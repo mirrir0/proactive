@@ -156,6 +156,32 @@ This is where ADR 0001 is actually reversed, and where the loss is real: no
 process boundary, so no `pm2 ls` and no `ps`. The replacement is
 `harness.watchTaskGraph()` and `pi.live`, which the dashboard already wants.
 
+## Phase 4 — the trigger log becomes submissions
+
+**Not designed.** This section exists so the phase is more than a table row; the decisions
+below are open, not taken.
+
+Today an inbound Event is written to the `events` table before it is processed, `id` is the
+primary key so a re-delivery is idempotent, events left `pending` by a crash are replayed at
+boot, and terminal events are pruned by retention. ADR 0002 decided all of that.
+
+A submission already carries the same three properties: admission is idempotent on `requestId`,
+a queued submission is committed in `pi.inbox` rather than in memory, and settlement is a record.
+So the phase is plausibly "delete the table and let the inbox be the queue".
+
+What has to be decided before it is a change:
+
+- **The record of what arrived.** ADR 0002 made the events table the durable account of every
+  inbound Event, including the ones that were ignored. A placed submission is not that: it is
+  consumed by the run that answers it. `docs/trace.md` reads a chat out of the durable state, and
+  it needs to keep being able to say what arrived and what became of it.
+- **Filtering's position.** Triggers pass a programmatic then a semantic filter before they reach
+  the Router. Submissions are admitted into a conversation, which is after that decision; either
+  the filters move ahead of admission, or the trigger log stays for the events that never became
+  triggers.
+- **Retention.** `pruneEvents` has a policy today. `pi.inbox` items leave when placed, and settled
+  submissions are records with no retention of their own.
+
 ---
 
 ## Deployment facts Phase 1 must not lose

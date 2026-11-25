@@ -3,7 +3,7 @@
  * One chat end to end: what the person said, what the Router did, what each dispatch did,
  * and what came back. Read-only, in the order it happened, with the waiting visible.
  *
- *     npm run trace [-- --latest | --chat <id> | --thread <id> | --task <id>] [--json]
+ *     pnpm run trace [-- --latest | --chat <id> | --thread <id> | --task <id>] [--json]
  */
 
 import { assemble, clip, formatSpan, type Trace } from "./trace/assemble.ts";
@@ -57,12 +57,12 @@ function parseArgs(argv: readonly string[]): Args {
 
 const USAGE = `trace — one chat's flow through the brain, read-only
 
-  npm run trace                       the chats this brain has, newest first
-  npm run trace -- --latest           the most recent chat, in full
-  npm run trace -- --chat <chatId>    one chat
-  npm run trace -- --thread <id>      one thread (a chat's, or a worker's)
-  npm run trace -- --task <taskId>    one dispatch's worker, in full
-  npm run trace -- --find "<phrase>"  which chat said this (from a pasted transcript)
+  pnpm run trace                       the chats this brain has, newest first
+  pnpm run trace -- --latest           the most recent chat, in full
+  pnpm run trace -- --chat <chatId>    one chat
+  pnpm run trace -- --thread <id>      one thread (a chat's, or a worker's)
+  pnpm run trace -- --task <taskId>    one dispatch's worker, in full
+  pnpm run trace -- --find "<phrase>"  which chat said this (from a pasted transcript)
 
   --state <path>   the database, a member's home, or the brains root
   --turns <n>      only the last n turns

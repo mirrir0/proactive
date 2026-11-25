@@ -7,13 +7,13 @@ by hand is `sqlite3` and squinting; `scripts/trace.ts` is the same thing, in the
 order it happened, with the waiting visible.
 
 ```sh
-npm run trace                                   # the chats this brain has, newest first
-npm run trace -- --latest                       # the most recent chat, in full
-npm run trace -- --chat <chatId>                # one chat
-npm run trace -- --thread <threadId>            # one thread: a chat's, or a worker's
-npm run trace -- --task <taskId>                # one dispatch, with its brief, then its worker
-npm run trace -- --chat <id> --turns 3 --full   # the last three turns, whole arguments
-npm run trace -- --chat <id> --json             # the trace as data, for a program
+pnpm run trace                                   # the chats this brain has, newest first
+pnpm run trace -- --latest                       # the most recent chat, in full
+pnpm run trace -- --chat <chatId>                # one chat
+pnpm run trace -- --thread <threadId>            # one thread: a chat's, or a worker's
+pnpm run trace -- --task <taskId>                # one dispatch, with its brief, then its worker
+pnpm run trace -- --chat <id> --turns 3 --full   # the last three turns, whole arguments
+pnpm run trace -- --chat <id> --json             # the trace as data, for a program
 ```
 
 `--state <path>` points it at a database, a member's home, or the brains root

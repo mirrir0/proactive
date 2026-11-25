@@ -48,7 +48,7 @@ mir hands rm <id>       # forget it entirely
 ## 2. Install the endpoint (on the machine)
 
 ```bash
-npm install -g .          # from a checkout; installs the `mir` binary
+pnpm add -g .              # from a checkout; installs the `mir` binary
 # or run without installing:
 npx tsx src/index.ts endpoint --help
 ```

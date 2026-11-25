@@ -26,6 +26,6 @@ if (existsSync(built)) {
     else process.exit(code ?? 0);
   });
 } else {
-  console.error("mir: no build found. Run `npm run build`, or install the package instead of a checkout.");
+  console.error("mir: no build found. Run `pnpm run build`, or install the package instead of a checkout.");
   process.exit(1);
 }

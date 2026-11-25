@@ -36,7 +36,7 @@ const log = createLogger({ level: "error", format: "json", write: () => {} });
  * with the proxy in front of it — and each costs seconds. They are the only tests here
  * that need a working OS sandbox, and they were 30 of this suite's 34 seconds.
  *
- * So they are opt-in: `npm run test:sandbox`. What stays on always is the pure logic —
+ * So they are opt-in: `pnpm run test:sandbox`. What stays on always is the pure logic —
  * the config a policy maps to, and a hand that claims to be sandboxed refusing to run
  * without one — because those are the invariants, and a slow test that needs a runtime
  * is not a check anybody runs on every save.

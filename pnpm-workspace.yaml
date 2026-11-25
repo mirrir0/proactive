@@ -1,8 +1,10 @@
+# pnpm 10+ blocks lifecycle scripts by default. These are the packages whose
+# postinstall actually builds or fetches a native binary; the rest stay blocked.
 allowBuilds:
-  '@google/genai': set this to true or false
-  esbuild: set this to true or false
-  koffi: set this to true or false
-  node-pty: set this to true or false
-  onnxruntime-node: set this to true or false
-  protobufjs: set this to true or false
-  sharp: set this to true or false
+  '@google/genai': false
+  esbuild: true
+  koffi: true
+  node-pty: true
+  onnxruntime-node: true
+  protobufjs: false
+  sharp: true

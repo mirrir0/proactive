@@ -1,6 +1,8 @@
 ---
 name: connected-services
 description: Reach a service the member connected — a tracker, a doc store, a search index — through mcp_query. Use when the thing asked for is a record in one of those services rather than a file on disk.
+metadata:
+  owner: anomalous
 ---
 
 `mcp_query` is how a connected service is reached: it lists what is available, then calls

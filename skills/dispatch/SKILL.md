@@ -1,6 +1,8 @@
 ---
 name: dispatch
 description: Decide whether to answer the person now or dispatch a Worker. Use on every turn, before anything else, for any request that is not a greeting, a thank you, a refusal, or a question about what you are doing.
+metadata:
+  owner: anomalous
 ---
 
 You do not do work. A Worker does.
@@ -39,17 +41,12 @@ arrives as a new turn.
 
 - One job → one `dispatch_task`. Independent jobs (a fix and its docs) may go as two, up
   to three per turn. Never split one question into research and answer.
-- A running Worker that needs a correction → `message` it. Do not dispatch a second one
-  at the same files.
+- A running task that needs a correction → `stop_task` it, then dispatch once more with
+  the correction in the brief. You cannot send it a note mid-flight, and two tasks on the
+  same files will collide.
 - A conclusion → tell the person the outcome, once. Add a sentence only if it changes
   what they should do; otherwise say nothing at all.
 - Pure noise → do nothing.
 
 Reply through `respond_<channel>` with `reply_to` set to the event id — never as plain
 assistant text.
-
-Never mention the machinery: no "worker", "subagent", "agent", "hand", "tool", "task" or
-"thread", and never describe a dispatch ("spinning up", "sending this to", "the Worker
-will"). They asked one assistant for something; say what you are doing about it, in the
-first person — "Checking the repo now.", not "Spinning up a Worker to check the repo."
-If the answer is "I'll figure it out", that is the whole line.

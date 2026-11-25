@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { RouterLayer } from "../src/router.ts";
+import { RouterLayer, ROUTER_TOOL_NAMES } from "../src/router.ts";
 import { MirStore } from "../src/store.ts";
 import { ThreadManager } from "../src/thread.ts";
 import { ContextManager } from "../src/context.ts";
@@ -817,8 +817,26 @@ test("the invariants go to the system prompt, and the skills go with them", asyn
 		assert.match(appended, /Write like a person talking to a person/);
 		assert.match(appended, /Never promise to come back/);
 
+		// Default-no: the Router is advertised the procedures it has the tools to follow.
+		// `hands` and `subagents` describe a Worker's tools and are not among them.
 		const names = loader.getSkills().skills.map((skill) => skill.name).sort();
-		assert.deepEqual(names, ["chat-title", "conclusion", "connected-services", "dispatch", "hands", "subagents"]);
+		assert.deepEqual(names, ["chat-title", "conclusion", "dispatch"]);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("the Router's tool surface is exactly the declared list, plus one reply tool per channel", async () => {
+	// ROUTER_TOOL_NAMES is what the skills are held to, so it has to be what the Router is
+	// actually given. A tool added to `buildTools` and not to the list is a tool no skill can
+	// name; a name in the list and not in the build is a skill telling the model to call nothing.
+	const h = await makeRouter({ script: () => [{ type: "tool", name: "respond_terminal", args: { text: "hi" } }] });
+	try {
+		h.router.submitTrigger(makeTrigger({ threadId: "the-chat", text: "hello" }));
+		await waitFor(() => (h.sessions[0]?.prompts.length ?? 0) > 0, 3000, "a turn");
+		const names = h.sessions[0]!.tools.map((tool) => tool.name).sort();
+		const expected = [...ROUTER_TOOL_NAMES, `respond_${h.channel.id}`].sort();
+		assert.deepEqual(names, expected);
 	} finally {
 		await h.cleanup();
 	}
@@ -1588,6 +1606,38 @@ test("a turn that only answers still ends the thread's turn", async () => {
 		// And it said it was running first, so a panel is not idle while it thinks.
 		const statuses = h.threadLog!.entries(chat).filter((entry) => entry.kind === "status").map((entry) => entry.status);
 		assert.deepEqual(statuses, ["running", "idle"]);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("the tool list in the turn prompt names only tools the Router has, and all of them", async () => {
+	// The prompt's inventory is what the model reads to know what exists. A tool it omits is
+	// one the model never calls — `journal`, `scratchpad` and `read_log` were missing from it
+	// while being registered — and a tool it names that was renamed is a failed call.
+	const h = await makeRouter({ script: () => [{ type: "tool", name: "respond_terminal", args: { text: "hi" } }] });
+	try {
+		h.router.submitTrigger(makeTrigger({ threadId: "the-chat", text: "hello" }));
+		await waitFor(() => (h.sessions[0]?.prompts.length ?? 0) > 0, 3000, "a turn");
+		const prompt = h.sessions[0]!.lastPrompt;
+		const line = /Your tools: (.+)/.exec(prompt)?.[1];
+		assert.ok(line !== undefined, "the prompt says what the Router's tools are");
+
+		// Each entry is `name (what it does)`, comma-separated. The note in parentheses is prose
+		// and may hold a comma of its own, so it goes before the list is split.
+		const declared: readonly string[] = ROUTER_TOOL_NAMES;
+		const named = line
+			.replace(/\([^)]*\)/g, "")
+			.split(",")
+			.map((entry) => entry.replace(/[.\s]+$/, "").trim())
+			.filter((entry) => entry !== "");
+		for (const name of named) {
+			if (name.startsWith("respond_")) continue;
+			assert.ok(declared.includes(name), `the prompt names \`${name}\`, which is not a Router tool`);
+		}
+		for (const name of declared) {
+			assert.ok(named.includes(name), `the prompt does not mention \`${name}\`, so the model will not call it`);
+		}
 	} finally {
 		await h.cleanup();
 	}

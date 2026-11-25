@@ -18,6 +18,28 @@ export const SKILLS_ROOT = fileURLToPath(new URL("../skills/", import.meta.url))
 /** The built-ins, as a list a test can hold the folder to. */
 export const SKILL_NAMES = ["chat-title", "conclusion", "connected-services", "dispatch", "hands", "subagents"] as const;
 
+/** The role a session plays. What it may be told is a function of what it can do. */
+export type BrainRole = "router" | "worker";
+
+/**
+ * Default-no, applied to the catalogue: a role is advertised only the procedures it has the
+ * tools to follow.
+ *
+ * Every skill costs tokens in every session that reads it, and a procedure naming a tool the
+ * reader does not have is worse than absent — it reads as an instruction and produces a failed
+ * call. `dispatch` opens "You do not do work. A Worker does", which is false for the thing that
+ * does the work; `hands` describes an `exec` the Router does not have. So the list is per role.
+ */
+export const ROLE_SKILLS: Readonly<Record<BrainRole, readonly string[]>> = {
+	router: ["chat-title", "conclusion", "dispatch"],
+	worker: ["conclusion", "connected-services", "hands", "subagents"],
+};
+
+/** What a role reads, as a list: the one place the catalogue and the tool agree. */
+export function skillsFor(role: BrainRole): readonly string[] {
+	return ROLE_SKILLS[role];
+}
+
 export interface SkillRoots {
 	/** Where the session runs: a Worker's working directory, the Router's state dir. */
 	readonly cwd: string;
@@ -29,6 +51,8 @@ export interface SkillRoots {
 	readonly systemPrompt?: string;
 		/** A Worker's cwd is its hand's root and is true; a Router has none, and any path it sees it may quote. */
 	readonly hideCwd?: boolean;
+		/** The names this role may be advertised. Absent means every built-in, for a test or a diagnostic. */
+	readonly skills?: readonly string[];
 }
 
 	/** Realpath: on macOS a temp dir is `/var/…` and its real name `/private/var/…`. */
@@ -71,7 +95,10 @@ export async function brainResourceLoader(roots: SkillRoots): Promise<DefaultRes
 			? { systemPromptOverride: (base: string | undefined) => (base ?? "").replace(/<cwd>[\s\S]*?<\/cwd>\n?/, "") }
 			: {}),
 		skillsOverride: (base) => {
-			const skills = base.skills.filter((skill) => under(skill.filePath, allowed));
+			const named = roots.skills === undefined ? undefined : new Set(roots.skills);
+			const skills = base.skills.filter(
+				(skill) => under(skill.filePath, allowed) && (named === undefined || named.has(skill.name)),
+			);
 			const dropped = base.skills.length - skills.length;
 			return {
 				skills,
@@ -90,9 +117,9 @@ export async function brainSkills(roots: SkillRoots): Promise<Skill[]> {
 }
 
 	/** pi renders a skills section only when the session has `read` or `bash`, which neither has. */
-export async function skillCatalogue(): Promise<string> {
+export async function skillCatalogue(role: BrainRole): Promise<string> {
 	const skills = await Promise.all(
-		SKILL_NAMES.map(async (name) => {
+		skillsFor(role).map(async (name) => {
 			const body = await readSkill(name).catch(() => undefined);
 			if (body === undefined) return undefined;
 			const description = /^description:\s*(.+)$/m.exec(body)?.[1]?.trim() ?? "";
@@ -141,7 +168,8 @@ export async function listSkills(roots: string[] = [SKILLS_ROOT]): Promise<strin
 }
 
 	/** The Router has no file tools, so this is what makes a skill reachable at all. */
-export function useSkillTool(roots: string[] = [SKILLS_ROOT]) {
+export function useSkillTool(role: BrainRole, roots: string[] = [SKILLS_ROOT]) {
+	const mine = skillsFor(role);
 	return defineTool({
 		name: "use_skill",
 		label: "Read a skill's instructions",
@@ -155,19 +183,32 @@ export function useSkillTool(roots: string[] = [SKILLS_ROOT]) {
 		}),
 		exposure: "direct",
 		async execute(_id: string, params: { name: string }) {
-			try {
-				const text = await readSkill(params.name, roots);
-				return { content: [{ type: "text" as const, text }], details: { name: params.name, skills: [] as string[] } };
-			} catch (err) {
-				const names = await listSkills(roots);
+			// A name outside this role's list is not a typo: it is another role's procedure,
+			// and reading it would tell the model about tools it does not have.
+			if (!mine.includes(params.name)) {
 				return {
 					content: [
 						{
 							type: "text" as const,
-							text: `${(err as Error).message}. Your skills are: ${names.join(", ")}.`,
+							text: `You have no skill called “${params.name}”. Your skills are: ${mine.join(", ")}.`,
 						},
 					],
-					details: { name: params.name, skills: names },
+					details: { name: params.name, skills: [...mine] },
+					isError: true,
+				};
+			}
+			try {
+				const text = await readSkill(params.name, roots);
+				return { content: [{ type: "text" as const, text }], details: { name: params.name, skills: [...mine] } };
+			} catch (err) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `${(err as Error).message}. Your skills are: ${mine.join(", ")}.`,
+						},
+					],
+					details: { name: params.name, skills: [...mine] },
 					isError: true,
 				};
 			}

@@ -1,6 +1,8 @@
 ---
 name: conclusion
 description: How to end a task — the answer, or the return value to a parent. Use before you stop working, whenever you are about to write your last message of a task.
+metadata:
+  owner: anomalous
 ---
 
 The last assistant message after your last tool call is the answer. Nothing after it is

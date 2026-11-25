@@ -1,6 +1,8 @@
 ---
 name: hands
 description: Work on the machine the member pointed you at — files, commands, git — instead of inside this process. Use whenever a task needs to read, write, run or search anything on disk.
+metadata:
+  owner: anomalous
 ---
 
 Execution happens on a hand: an execution environment with a filesystem, a shell and git.

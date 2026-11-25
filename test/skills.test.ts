@@ -13,11 +13,13 @@
 
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import {
+	ROLE_SKILLS,
 	SKILL_NAMES,
 	SKILLS_ROOT,
 	brainResourceLoader,
@@ -26,8 +28,13 @@ import {
 	readSkill,
 	skillBody,
 	skillCatalogue,
+	skillsFor,
 	useSkillTool,
+	type BrainRole,
 } from "../src/skills.ts";
+import { ROUTER_TOOL_NAMES, ROUTER_INVARIANTS } from "../src/router.ts";
+import { WORKER_TOOL_NAMES, WORKER_INVARIANTS, createAgentTools } from "../src/worker.ts";
+import { createHandTools } from "../src/hands/tools.ts";
 
 function tempDir(prefix = "mir-skills-"): string {
 	return mkdtempSync(join(tmpdir(), prefix));
@@ -112,7 +119,7 @@ test("every built-in is a real, loadable skill with a routing description", asyn
 });
 
 test("use_skill returns the body, and an unknown name says what exists", async () => {
-	const tool = useSkillTool();
+	const tool = useSkillTool("router");
 	const found = await tool.execute("call-1", { name: "conclusion" }, undefined, undefined, undefined as never);
 	const text = (found.content[0] as { text: string }).text;
 	assert.match(text, /The last assistant message after your last tool call is the answer/);
@@ -120,8 +127,23 @@ test("use_skill returns the body, and an unknown name says what exists", async (
 	const missing = await tool.execute("call-2", { name: "nope" }, undefined, undefined, undefined as never);
 	const said = (missing.content[0] as { text: string }).text;
 	assert.equal(missing.isError, true);
-	assert.match(said, /no skill called "nope"/);
-	assert.match(said, /Your skills are: chat-title, conclusion, connected-services, dispatch, hands, subagents/);
+	assert.match(said, /You have no skill called/);
+	assert.match(said, /Your skills are: chat-title, conclusion, dispatch/);
+});
+
+test("use_skill refuses another role's procedure, and names its own", async () => {
+	// A Worker told to read `dispatch` reads "You do not do work. A Worker does" — false for
+	// the thing that does the work — and a Router told to read `hands` is told about an
+	// `exec` it has no tool for. The refusal is the same list the catalogue advertises.
+	const router = useSkillTool("router");
+	const denied = await router.execute("call-1", { name: "hands" }, undefined, undefined, undefined as never);
+	assert.equal(denied.isError, true);
+	assert.match((denied.content[0] as { text: string }).text, /chat-title, conclusion, dispatch/);
+
+	const worker = useSkillTool("worker");
+	const own = await worker.execute("call-2", { name: "hands" }, undefined, undefined, undefined as never);
+	assert.equal(own.isError, undefined);
+	assert.match((own.content[0] as { text: string }).text, /`exec\(\{ argv \}\)`/);
 });
 
 test("a skill name cannot walk out of the skills folder", async () => {
@@ -143,7 +165,8 @@ test("the Router's prompt is its own: no coding-assistant framing, no path, and 
 		cwd: dir,
 		agentDir: join(dir, "agent"),
 		invariants: ["an invariant"],
-		systemPrompt: ["You are one person's assistant, in a chat with them.", await skillCatalogue()]
+		skills: skillsFor("router"),
+		systemPrompt: ["You are one person's assistant, in a chat with them.", await skillCatalogue("router")]
 			.filter((part) => part !== "")
 			.join("\n\n"),
 		hideCwd: true,
@@ -156,4 +179,148 @@ test("the Router's prompt is its own: no coding-assistant framing, no path, and 
 	assert.match(rendered, /You are one person's assistant/, "its own framing");
 	assert.match(rendered, /use_skill/, "and how to read a skill");
 	assert.match(rendered, /`dispatch`/, "the skills listed by name");
+});
+
+/**
+ * The role split, and the drift it prevents.
+ *
+ * Every skill costs tokens in every session that reads it, and a procedure naming a tool the
+ * reader does not have is worse than absent: it reads as an instruction and produces a failed
+ * call. These hold the catalogue, the tool surface and the prose to one list each, because the
+ * three drifted apart silently before.
+ */
+
+const ROLES: BrainRole[] = ["router", "worker"];
+
+function roleTools(role: BrainRole): readonly string[] {
+	return role === "router" ? ROUTER_TOOL_NAMES : WORKER_TOOL_NAMES;
+}
+
+function roleInvariants(role: BrainRole): readonly string[] {
+	return role === "router" ? ROUTER_INVARIANTS : WORKER_INVARIANTS;
+}
+
+test("a role is advertised only the skills it has the tools to follow", async () => {
+	for (const role of ROLES) {
+		const dir = tempDir();
+		const skills = await brainSkills({ cwd: dir, agentDir: join(dir, "agent"), skills: skillsFor(role) });
+		const names = skills.map((skill) => skill.name).sort();
+		assert.deepEqual(names, [...skillsFor(role)].sort(), `${role} was advertised the wrong skills`);
+
+		// And the catalogue it is told about is the same list, not a second one.
+		const catalogue = await skillCatalogue(role);
+		for (const other of SKILL_NAMES) {
+			const listed = catalogue.includes(`\`${other}\``);
+			assert.equal(listed, skillsFor(role).includes(other), `${role}'s catalogue disagrees about ${other}`);
+		}
+	}
+});
+
+test("every built-in is assigned to a role, and every assignment is a built-in", () => {
+	const assigned = new Set<string>();
+	for (const role of ROLES) {
+		for (const name of ROLE_SKILLS[role]) {
+			assert.ok(
+				(SKILL_NAMES as readonly string[]).includes(name),
+				`${role} is assigned "${name}", which is not a built-in skill`,
+			);
+			assigned.add(name);
+		}
+	}
+	for (const name of SKILL_NAMES) {
+		assert.ok(assigned.has(name), `"${name}" has a folder but no role reads it`);
+	}
+});
+
+test("every skill carries an owner, so staleness has somewhere to go", async () => {
+	// The maintenance story starts here: a scanner can flag a contradiction, but only the
+	// owner can decide which side is right.
+	for (const name of SKILL_NAMES) {
+		const raw = await readFile(join(SKILLS_ROOT, name, "SKILL.md"), "utf8");
+		const frontmatter = raw.slice(0, raw.indexOf("\n---", 3));
+		assert.match(frontmatter, /^\s+owner:\s*\S+/m, `${name} has no owner in its frontmatter`);
+	}
+});
+
+test("a skill names no tool the role that reads it does not have", async () => {
+	// `respond_<channel>` is a pattern, not a name: each Channel adds its own response tool.
+	const PATTERN = /^respond_/;
+	for (const role of ROLES) {
+		const tools = roleTools(role);
+		for (const name of skillsFor(role)) {
+			const raw = await readFile(join(SKILLS_ROOT, name, "SKILL.md"), "utf8");
+			// Backticked identifiers are how these files name a tool. Anything else is prose.
+			for (const match of raw.matchAll(/`([a-z][a-z0-9_]*)`/g)) {
+				const word = match[1]!;
+				if (PATTERN.test(word)) continue;
+				// Only words shaped like a tool and known to some role are checked: a skill
+				// also backticks fields (`endpoint`), modes (`parent`) and words of art.
+				if (!tools.includes(word)) {
+					assert.ok(
+						!allToolNames().includes(word),
+						`${name} (read by the ${role}) names \`${word}\`, which the ${role} does not have`,
+					);
+				}
+			}
+		}
+	}
+});
+
+test("no rule lives in both an invariant and a skill", async () => {
+	// The Router's own comment says it: "The skill is the only copy: a rule stated twice
+	// drifts." It had drifted — the machinery paragraph was in both. A shared sentence is
+	// the detectable form of the problem.
+	const normalise = (text: string) => text.replace(/[*`"“”]/g, "").replace(/\s+/g, " ").trim();
+	for (const role of ROLES) {
+		const invariants = roleInvariants(role).map(normalise);
+		for (const name of skillsFor(role)) {
+			const body = normalise(await readSkill(name));
+			for (const invariant of invariants) {
+				// Longest shared run, not whole-string equality: a copy is usually reworded.
+				const shared = longestSharedRun(invariant, body, 12);
+				assert.ok(
+					shared === undefined,
+					`the ${role} reads the same rule twice: "${shared}" is in both an invariant and ${name}`,
+				);
+			}
+		}
+	}
+});
+
+function allToolNames(): string[] {
+	return [...ROUTER_TOOL_NAMES, ...WORKER_TOOL_NAMES];
+}
+
+/** The longest run of words present in both, when it reaches `minWords`. */
+function longestSharedRun(a: string, b: string, minWords: number): string | undefined {
+	const words = a.split(" ");
+	for (let size = words.length; size >= minWords; size--) {
+		for (let start = 0; start + size <= words.length; start++) {
+			const run = words.slice(start, start + size).join(" ");
+			if (b.includes(run)) return run;
+		}
+	}
+	return undefined;
+}
+
+test("the Worker's declared tools are the ones its factories build", async () => {
+	// The other half of the loop: WORKER_TOOL_NAMES is what `hands` and `subagents` are held
+	// to, so it must be a subset of what the Worker can actually be offered. Capabilities and
+	// the tool policy narrow the set at spawn; nothing may add to it.
+	const channel = {
+		dispatchChild: async () => ({ ok: true, text: "" }),
+		message: () => {},
+		stopTask: async () => ({ ok: true }),
+	};
+	const agentTools = createAgentTools(channel, { taskId: "task-1", canDispatch: true });
+	const handTools = createHandTools({ client: { execute: async () => ({ ok: true }) } as never });
+	const declared: readonly string[] = WORKER_TOOL_NAMES;
+	const built = [...agentTools, ...handTools].map((tool) => String(tool.name));
+	for (const name of built) {
+		assert.ok(declared.includes(name), `the Worker builds \`${name}\`, which is not declared`);
+	}
+	// And the ones the skills rely on are in the built set, not merely declared.
+	for (const name of ["exec", "read_file", "list_hands", "dispatch_task", "message"]) {
+		assert.ok(built.includes(name), `the Worker does not build \`${name}\`, which its skills name`);
+	}
 });

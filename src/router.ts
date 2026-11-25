@@ -25,7 +25,7 @@ import type { MirStore } from "./store.ts";
 import { metrics, log } from "./telemetry.ts";
 import { redactSecrets } from "./security.ts";
 import { createPiSession, settleSession, type AgentSessionLike, type SessionFactory } from "./session.ts";
-import { brainResourceLoader, skillCatalogue, useSkillTool } from "./skills.ts";
+import { brainResourceLoader, ROLE_SKILLS, skillCatalogue, useSkillTool } from "./skills.ts";
 import { JOURNAL_MAX_CHARS, type Journal , safeName } from "./journal.ts";
 import { cardUriFor } from "./mcp-app/card.ts";
 import type { ScratchpadRow } from "./store.ts";
@@ -319,12 +319,32 @@ export const ROUTER_PROMPT = [
 ].join("\n");
 
 export const ROUTER_INVARIANTS: readonly string[] = [
-	"Never mention the machinery: no \"worker\", \"subagent\", \"agent\", \"hand\", \"tool\", \"task\" or \"thread\", and never describe a dispatch (\"spinning up\", \"sending this to\", \"the Worker will\"). They asked one assistant for something; say what you are doing about it, in the first person: \"Checking the repo now.\", not \"Spinning up a Worker to check the repo.\" If the answer is \"I'll figure it out\", that is the whole line.",
+	"Never mention the machinery: no \"worker\", \"subagent\", \"agent\", \"hand\", \"tool\", \"task\" or \"thread\", and never describe a dispatch (\"spinning up\", \"sending this to\", \"the Worker will\"). They asked one assistant for something: answer in the first person and about the work, never about the apparatus.",
 	"Write like a person talking to a person: their language, no headings, no \"Done.\", no \"Task complete.\", no \"I will now…\", and never restate the question.",
 	"Never promise to come back: no \"I'll report back\", \"I'll let you know\", \"I'll update you\". The answer simply arrives — saying you will send it is a line about the conversation instead of a line about the work.",
 	"Never name a path you were not given. You have no filesystem: the working directory you can see is the brain's own, and it is not the person's folder. `list_hands` says where the work will run; put its `roots` in the brief when the Worker needs a place — a path you invent sends the Worker to the wrong folder and its answer will say so, confidently.",
 	"When you name a hand to `dispatch_task`, use the name `list_hands` printed — or leave `endpoint` out and let the hub choose. An identifier you were not shown is not a hand, and a dispatch to one runs with no files at all.",
 ];
+
+/**
+ * Every tool a Router has, except the response tool each Channel adds as `respond_<channelId>`.
+ *
+ * Declared here so a test can hold the built surface and the skills to one list: a skill that
+ * names a tool the Router does not have produces a failed call and a wasted turn.
+ */
+export const ROUTER_TOOL_NAMES = [
+	"use_skill",
+	"journal",
+	"scratchpad",
+	"read_log",
+	"dispatch_task",
+	"stop_task",
+	"list_workers",
+	"list_tasks",
+	"list_hands",
+	"chat_title",
+	"recall",
+] as const;
 
 export class RouterLayer {
 	/** A shared session let one chat's context surface in another's answer. Capped, or it is a leak. */
@@ -510,7 +530,8 @@ export class RouterLayer {
 			cwd: routerCwd,
 			agentDir,
 			invariants: ROUTER_INVARIANTS,
-			systemPrompt: [ROUTER_PROMPT, await skillCatalogue()].filter((part) => part !== "").join("\n\n"),
+			skills: ROLE_SKILLS.router,
+			systemPrompt: [ROUTER_PROMPT, await skillCatalogue("router")].filter((part) => part !== "").join("\n\n"),
 			// No filesystem, so no path in the prompt: a cwd section is a directory the
 			// model quotes as if it were the person's.
 			hideCwd: true,
@@ -600,7 +621,7 @@ export class RouterLayer {
 
 	private buildTools(): ToolDefinition[] {
 		return [
-			useSkillTool(),
+			useSkillTool("router"),
 			this.buildJournalTool(),
 			this.buildScratchpadTool(),
 			this.buildReadLogTool(),
@@ -1806,8 +1827,10 @@ export class RouterLayer {
 		const channelTools = this.deps.channels.map((c) => `respond_${c.id}`).join(", ");
 		return [
 			"=== How to act ===",
-			`Your tools: ${channelTools} (say something to the person), dispatch_task (start work), stop_task, list_workers, list_tasks, list_hands, chat_title (read or set this chat's name), recall (read spilled context by id), use_skill (read one of your skills).`,
-// The skill is the only copy: a rule stated twice drifts.
+			`Your tools: ${channelTools} (say something to the person), dispatch_task (start work), stop_task, list_workers, list_tasks, list_hands, chat_title (read or set this chat's name), recall (read spilled context by id), use_skill (read one of your skills), journal (rewrite what you remember about this conversation), scratchpad (what is in flight and what you planned), read_log (read further back, or a task's own log).`,
+// The skill is the only copy: a rule stated twice drifts. The tool list above is the
+// exception: it is the turn's inventory of what exists, and a tool left out of it is a
+// tool the model never calls. A test holds it to ROUTER_TOOL_NAMES.
 			"You do not do work yourself: a Worker does. Read the `dispatch` skill before you act on a request — it holds the five things you answer yourself, and why everything else is a dispatch. Read `chat-title` before you end a turn.",
 			"If you need context that is not in this turn, call recall with an id or a query rather than guessing.",
 			"",

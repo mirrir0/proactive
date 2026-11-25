@@ -1,6 +1,8 @@
 ---
 name: subagents
 description: Split a task into independent checks that run at once. Use when the work divides into parts that do not need each other's answers — several files to read, several suspects to verify.
+metadata:
+  owner: anomalous
 ---
 
 `dispatch_task` from inside a task runs a subagent and waits for its conclusion. It is a

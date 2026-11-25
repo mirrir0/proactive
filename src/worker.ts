@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { type WorkerCapabilities, DEFAULT_WORKER_CAPABILITIES } from "./security.ts";
 import { createPiSession, type AgentSessionLike, type SessionFactory } from "./session.ts";
-import { brainResourceLoader, skillCatalogue, useSkillTool } from "./skills.ts";
+import { brainResourceLoader, ROLE_SKILLS, skillCatalogue, useSkillTool } from "./skills.ts";
 import { metrics, log } from "./telemetry.ts";
 
 /** How a Worker reports to the Router (implemented over the IPC control channel). */
@@ -43,6 +43,31 @@ export const WORKER_INVARIANTS: readonly string[] = [
 	"Never invent a path. A path comes from the task, from `list_hands`, or from listing a folder you were given.",
 	"Your conclusion is the answer, not a status report: no \"I will now\", no headings, no restating the task.",
 ];
+
+/**
+ * Every tool a Worker can be offered, before its capabilities and its tool policy narrow the
+ * set. Declared here so a test can hold the skills to it: `hands` and `subagents` name these,
+ * and a name that no longer exists is an instruction to call nothing.
+ */
+export const WORKER_TOOL_NAMES = [
+	"use_skill",
+	"message",
+	"stop_task",
+	"dispatch_task",
+	"release_event",
+	"unsubscribe_thread",
+	"exec",
+	"read_file",
+	"write_file",
+	"list_dir",
+	"git",
+	"jobs",
+	"job_output",
+	"kill_job",
+	"list_hands",
+	"mcp_query",
+	"codemode",
+] as const;
 
 export interface WorkerRuntimeOptions {
 	taskId: string;
@@ -213,7 +238,8 @@ export class WorkerRuntime {
 			cwd: workerCwd,
 			agentDir,
 			invariants: WORKER_INVARIANTS,
-			systemPrompt: [WORKER_PROMPT, await skillCatalogue()].filter((part) => part !== "").join("\n\n"),
+			skills: ROLE_SKILLS.worker,
+			systemPrompt: [WORKER_PROMPT, await skillCatalogue("worker")].filter((part) => part !== "").join("\n\n"),
 		});
 		worker.session = await factory({
 			cwd: workerCwd,
@@ -228,7 +254,7 @@ export class WorkerRuntime {
 			tools: (options.customTools ?? []).map((tool) => String(tool.name)),
 			agentDir,
 			resourceLoader,
-			customTools: [...(options.customTools ?? []), useSkillTool()],
+			customTools: [...(options.customTools ?? []), useSkillTool("worker")],
 		});
 		worker.session.subscribe((event: any) => {
 			if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {

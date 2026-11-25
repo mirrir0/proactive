@@ -1,6 +1,8 @@
 ---
 name: chat-title
 description: Name the chat this turn is answering, and rename it when the subject moves. Use on the first real request in a chat, and on any later turn whose subject the current name no longer describes.
+metadata:
+  owner: anomalous
 ---
 
 The title is what the person sees in their list. A chat called "Chat" is one they cannot

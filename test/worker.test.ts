@@ -197,14 +197,15 @@ test("dispose: a disposed worker refuses further turns", async () => {
 });
 
 test("a Worker is handed the brain's skills, and use_skill to read one", async () => {
-	// The Worker's procedure lives in the same six files the Router's does — it is
-	// the same brain — and it is given the one tool that makes them readable.
+	// The Worker's procedures come from the same folder the Router's do — it is the same
+	// brain — but it is advertised only the ones it has the tools to follow. `dispatch`
+	// tells its reader "you do not do work", which is false for the thing that does.
 	const { sessions } = await makeWorker();
 	const loader = sessions[0]!.resourceLoader as {
 		getSkills(): { skills: Array<{ name: string }> };
 	};
 	const names = loader.getSkills().skills.map((skill) => skill.name).sort();
-	assert.deepEqual(names, ["chat-title", "conclusion", "connected-services", "dispatch", "hands", "subagents"]);
+	assert.deepEqual(names, ["conclusion", "connected-services", "hands", "subagents"]);
 	const tools = sessions[0]!.tools.map((tool) => tool.name);
 	assert.ok(tools.includes("use_skill"), `expected use_skill among ${tools.join(", ")}`);
 });

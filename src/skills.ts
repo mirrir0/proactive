@@ -16,7 +16,7 @@ import { Type } from "typebox";
 export const SKILLS_ROOT = fileURLToPath(new URL("../skills/", import.meta.url));
 
 /** The built-ins, as a list a test can hold the folder to. */
-export const SKILL_NAMES = ["chat-title", "conclusion", "connected-services", "dispatch", "hands", "subagents"] as const;
+export const SKILL_NAMES = ["chat-title", "conclusion", "dispatch", "hands", "subagents"] as const;
 
 /** The role a session plays. What it may be told is a function of what it can do. */
 export type BrainRole = "router" | "worker";
@@ -32,7 +32,7 @@ export type BrainRole = "router" | "worker";
  */
 export const ROLE_SKILLS: Readonly<Record<BrainRole, readonly string[]>> = {
 	router: ["chat-title", "conclusion", "dispatch"],
-	worker: ["conclusion", "connected-services", "hands", "subagents"],
+	worker: ["conclusion", "hands", "subagents"],
 };
 
 /** What a role reads, as a list: the one place the catalogue and the tool agree. */

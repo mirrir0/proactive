@@ -1,8 +1,9 @@
 /**
  * pm2 ecosystem for mir.
  *
- * Only the daemon is declared here; Workers (`mir-worker-<taskId>`) are spawned
- * on demand by the daemon via the pm2 API (ADR 0001).
+ * Only the daemon is declared here. There is no second process: a Worker is a
+ * conversation inside it (ADR 0008), so pm2 starts one app and that is the whole
+ * deployment.
  *
  *   pm2 start ecosystem.config.cjs
  */

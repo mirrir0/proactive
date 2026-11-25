@@ -3,13 +3,12 @@ import assert from "node:assert/strict";
 import { SuperAgent } from "../src/superagent.ts";
 import { MirStore } from "../src/store.ts";
 import { DEFAULT_CONFIG, type SuperAgentConfig } from "../src/types.ts";
-import { FakeSpawner, RecordingChannel, makeEvent, rmDir, tmpDir, waitFor, tick } from "./helpers/fakes.ts";
+import { RecordingChannel, makeEvent, rmDir, tmpDir, waitFor, tick } from "./helpers/fakes.ts";
 import { scriptedRuns, type Script } from "./helpers/scripted-session.ts";
 
 async function makeAgent(options: { script?: Script; seed?: (store: MirStore) => void; config?: Partial<SuperAgentConfig> } = {}) {
 	const dir = tmpDir();
 	const channel = new RecordingChannel("http", "http");
-	const spawner = new FakeSpawner();
 	const scripted = scriptedRuns({
 		script: options.script ?? (() => [{ type: "tool", name: "respond_http", args: { text: "ok" } }]),
 	});
@@ -40,7 +39,6 @@ async function makeAgent(options: { script?: Script; seed?: (store: MirStore) =>
 	}
 	const agent = new SuperAgent(config, {
 		channels: [channel],
-		processManager: spawner,
 		modelRuntime: { getModel: () => ({}) } as any,
 		model: {} as any,
 		runs: async (tools, instructions) => {
@@ -53,7 +51,7 @@ async function makeAgent(options: { script?: Script; seed?: (store: MirStore) =>
 	return {
 		agent,
 		channel,
-		spawner,
+		runs: scripted,
 		sessions: scripted.sessions,
 		dir,
 		cleanup: async () => {
@@ -143,7 +141,7 @@ test("durable tasks: a dispatched task is visible in the store immediately", asy
 		const stored = h.agent.getStore().getTask(taskId);
 		assert.equal(stored?.title, "ship it");
 		assert.equal(stored?.status, "running");
-		assert.equal(h.spawner.spawned.length, 1);
+		assert.equal(h.runs.dispatched.length, 1, "the Worker was dispatched as a durable task");
 		// Spilled into the recall graph too.
 		assert.match(h.agent.getContext().recall(`task:${taskId}`)?.summary ?? "", /ship it/);
 	} finally {
@@ -151,10 +149,9 @@ test("durable tasks: a dispatched task is visible in the store immediately", asy
 	}
 });
 
-test("stop: closes the store and the control socket", async () => {
+test("stop: closes the store and the run layer", async () => {
 	const h = await makeAgent();
 	await h.agent.stop();
-	assert.equal(h.spawner.disconnected, true);
 	// A second stop is a no-op rather than a throw.
 	await h.agent.stop();
 	rmDir(h.dir);

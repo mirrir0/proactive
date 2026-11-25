@@ -5,7 +5,6 @@
 
 import { loadEnv } from "./env.ts";
 import { buildConfig, runDaemon } from "./daemon.ts";
-import { ProcessManager } from "./process-manager.ts";
 import { MirStore } from "./store.ts";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -80,7 +79,6 @@ async function pm2ctl(cmd: string): Promise<void> {
 
 function printStatus(store: MirStore): void {
 	const tasks = store.listTasks();
-	const workers = store.listWorkers();
 	const counts = store.counts();
 	console.log(`state: ${JSON.stringify(counts)}`);
 	if (tasks.length === 0) {
@@ -93,16 +91,6 @@ function printStatus(store: MirStore): void {
 				`  ${t.id}  ${t.status.padEnd(9)} ${t.fast ? "fast " : "     "} ${when}  ${t.title}${
 					t.error ? `  (${t.error})` : ""
 				}`,
-			);
-		}
-	}
-	if (workers.length > 0) {
-		console.log("\nworkers (last known):");
-		for (const w of workers) {
-			console.log(
-				`  ${w.id}  task=${w.taskId}  ${w.status}  heartbeat ${Math.round(
-					(Date.now() - w.lastHeartbeat) / 1000,
-				)}s ago  ${w.progress ?? ""}`,
 			);
 		}
 	}
@@ -165,13 +153,6 @@ async function main(): Promise<void> {
 	if (cmd === "status") {
 		const store = MirStore.open(config.stateDir);
 		printStatus(store);
-		const pm = new ProcessManager();
-		const live = await pm.listWorkers().catch(() => []);
-		await pm.disconnect().catch(() => {});
-		if (live.length > 0) {
-			console.log("\npm2 worker processes:");
-			for (const p of live) console.log(`  ${p.name}  ${p.status}  pid=${p.pid ?? "-"}`);
-		}
 		store.close();
 		return;
 	}

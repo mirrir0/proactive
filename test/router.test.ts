@@ -6,8 +6,8 @@ import { ThreadManager } from "../src/thread.ts";
 import { ContextManager } from "../src/context.ts";
 import { DEFAULT_CONFIG, type SuperAgentConfig } from "../src/types.ts";
 import { Journal } from "../src/journal.ts";
-import { RecordingChannel, FakeSpawner, makeTrigger, rmDir, tmpDir, waitFor, tick } from "./helpers/fakes.ts";
-import { scriptedRuns, type Script } from "./helpers/scripted-session.ts";
+import { RecordingChannel, makeTrigger, rmDir, tmpDir, waitFor, tick } from "./helpers/fakes.ts";
+import { scriptedRuns, type Script, type ScriptedRuns } from "./helpers/scripted-session.ts";
 import { ThreadLog } from "../src/threadlog.ts";
 import type { ThreadEntry } from "../src/threadlog.ts";
 import { createLogger } from "../src/telemetry.ts";
@@ -18,7 +18,12 @@ interface Harness {
 	threads: ThreadManager;
 	context: ContextManager;
 	channel: RecordingChannel;
-	spawner: FakeSpawner;
+	/** The fake run layer: what was dispatched, what was stopped, and how a Worker answers. */
+	runs: ScriptedRuns;
+	/** A Worker finishes with these words, as its transcript would hold them. */
+	settle: (workerId: string, text: string) => Promise<void>;
+	/** A Worker that ended without an answer. */
+	failWorker: (workerId: string, reason: string) => Promise<void>;
 	config: SuperAgentConfig;
 	sessions: ReturnType<typeof scriptedRuns>["sessions"];
 	/** The instructions the Router handed the run layer. */
@@ -59,8 +64,6 @@ async function makeRouter(
 	const threadLog = options.threadLog === true
 		? new ThreadLog({ store, log: createLogger({ level: "error", format: "json", write: () => {} }) })
 		: undefined;
-	const spawner = new FakeSpawner();
-	if (options.workerError !== undefined) spawner.workerError = options.workerError;
 	const config: SuperAgentConfig = {
 		...DEFAULT_CONFIG,
 		sessionDir: "",
@@ -72,7 +75,6 @@ async function makeRouter(
 		maxConcurrentWorkers: options.maxConcurrentWorkers ?? 4,
 		maxTriggerAttempts: options.maxTriggerAttempts ?? 3,
 		routerRetryBackoffMs: 1,
-		...(options.helloTimeoutMs === undefined ? {} : { workerHelloTimeoutMs: options.helloTimeoutMs }),
 		objectRetention: 1000,
 	};
 	const journal = options.journal === true ? new Journal({ dir: `${dir}/journal`, log: createLogger({ level: "error", format: "json", write: () => {} }), git: false }) : undefined;
@@ -85,11 +87,11 @@ async function makeRouter(
 			scripted.useTools(tools, instructions);
 			return scripted.runs;
 		},
+		modelRef: (fast) => ({ provider: "test", modelId: fast ? "fast" : "main" }),
 		config,
 		context,
 		threads,
 		channels: [channel],
-		processManager: spawner,
 		store,
 		onTurnComplete: () => {},
 		hands: options.hands,
@@ -103,7 +105,6 @@ async function makeRouter(
 		threads,
 		context,
 		channel,
-		spawner,
 		config,
 		sessions: scripted.sessions,
 		// A getter: the instructions are handed over when the first turn opens the run layer.
@@ -114,6 +115,18 @@ async function makeRouter(
 		threadLog,
 		journal,
 		dir,
+		/** The fake run layer: what was dispatched, what was stopped, and how a Worker answers. */
+		runs: scripted,
+		/** A Worker finishes with these words, as its transcript would hold them. */
+		settle: async (workerId: string, text: string) => {
+			scripted.settle(workerId, text);
+			await tick(0);
+		},
+		/** A Worker that ended without an answer. */
+		failWorker: async (workerId: string, reason: string) => {
+			scripted.fail(workerId, reason);
+			await tick(0);
+		},
 		cleanup: async () => {
 			await router.dispose();
 			store.close();
@@ -230,8 +243,7 @@ test("conclusions: a worker result is relayed once and the task is marked done",
 			replyTo: "evt-origin",
 		});
 		const workerId = h.router.listWorkers()[0]!.id;
-		h.router.handleWorkerHello(workerId);
-		await h.router.handleWorkerConclusion(workerId, "fixed: changed 3 files");
+		await h.settle(workerId, "fixed: changed 3 files");
 
 		await waitFor(() => h.channel.replies.length === 1, 2000, "one relayed reply");
 		assert.equal(h.channel.replies[0]!.text, "all done");
@@ -252,12 +264,11 @@ test("worker death: the task fails and the Router is told", async () => {
 			channelId: "terminal",
 		});
 		const workerId = h.router.listWorkers()[0]!.id;
-		h.router.handleWorkerDisconnect(workerId);
+		h.runs.crash(workerId, "worker process exited before reporting a conclusion");
 
 		await waitFor(() => h.channel.replies.length === 1, 2000, "a reply about the death");
 		assert.equal(h.router.getTask(task.id)?.status, "failed");
 		assert.match(h.sessions[0]!.lastPrompt, /exited without a conclusion/);
-		assert.ok(h.spawner.killed.includes(task.id), "the pm2 app is cleaned up");
 	} finally {
 		await h.cleanup();
 	}
@@ -271,13 +282,13 @@ test("capacity: tasks beyond the worker limit queue instead of failing", async (
 
 		assert.equal(first.status, "running");
 		assert.equal(second.status, "queued");
-		assert.equal(h.spawner.spawned.length, 1);
+		assert.equal(h.runs.dispatched.length, 1);
 		assert.equal(h.store.getTask(second.id)?.status, "queued");
 
-		const firstWorker = h.router.listWorkers()[0]!.id;
-		await h.router.reapWorker(firstWorker);
+		// The Worker answering is what frees the slot.
+		await h.settle(h.router.listWorkers()[0]!.id, "first one done");
 
-		await waitFor(() => h.spawner.spawned.length === 2, 2000, "queued task spawned");
+		await waitFor(() => h.runs.dispatched.length === 2, 2000, "queued task started");
 		assert.equal(h.router.getTask(second.id)?.status, "running");
 	} finally {
 		await h.cleanup();
@@ -302,10 +313,10 @@ test("capacity: a full dispatch queue rejects rather than growing without bound"
 test("spawn failure: the task is marked failed instead of throwing at the Router", async () => {
 	const h = await makeRouter({ script: () => [] });
 	try {
-		h.spawner.failNextWith = "pm2 exploded";
+		h.runs.failNextWith = "the run layer refused it";
 		const task = await h.router.dispatchTask({ title: "doomed", description: "x" });
 		assert.equal(task.status, "failed");
-		assert.match(task.error ?? "", /pm2 exploded/);
+		assert.match(task.error ?? "", /the run layer refused it/);
 		assert.equal(h.store.getTask(task.id)?.status, "failed");
 		assert.equal(h.router.listWorkers().length, 0);
 	} finally {
@@ -402,7 +413,7 @@ test("stop_task: cancels the task, aborts the worker and frees the slot", async 
 		const stopped = await h.router.stopTask(task.id, "user cancelled");
 		assert.equal(stopped.status, "cancelled");
 		assert.equal(h.router.getTask(task.id)?.status, "cancelled");
-		assert.ok(h.spawner.killed.includes(task.id));
+		assert.equal(h.runs.stopped.length, 1, "the anchor was stopped");
 		assert.equal(h.router.listWorkers().length, 0);
 	} finally {
 		await h.cleanup();
@@ -444,7 +455,7 @@ test("worker hand-back: a released event returns to the Router and the subscript
 			channelId: "terminal",
 		});
 		const workerId = h.router.listWorkers()[0]!.id;
-		assert.deepEqual(h.threads.getSubscribers("thread-1"), [workerId]);
+		assert.deepEqual(h.threads.getSubscribers("thread-1"), [task.id]);
 
 		// The event the worker was handed must exist in the trigger log.
 		h.store.insertEvent({
@@ -456,7 +467,7 @@ test("worker hand-back: a released event returns to the Router and the subscript
 			status: "delivered",
 			attempts: 0,
 		});
-		h.router.handleWorkerRelease(workerId, "evt-followup", "not mine");
+		h.router.workerControls.release(task.id, "evt-followup", "not mine");
 
 		await waitFor(() => h.channel.replies.length === 1, 2000, "router reply after hand-back");
 		assert.deepEqual(h.threads.getSubscribers("thread-1"), [], "subscription released");
@@ -487,7 +498,7 @@ test("retry: a failed conclusion relay is retried, not dropped", async () => {
 	try {
 		await h.router.dispatchTask({ title: "t", description: "d", channelId: "terminal" });
 		const workerId = h.router.listWorkers()[0]!.id;
-		await h.router.handleWorkerConclusion(workerId, "the work is finished");
+		await h.settle(workerId, "the work is finished");
 
 		await waitFor(() => h.channel.replies.length === 1, 3000, "relayed conclusion");
 		assert.equal(h.channel.replies[0]!.text, "relayed on retry");
@@ -531,9 +542,9 @@ test("hands: a pinned task carries the hand and hub socket into the worker spec"
 	});
 	try {
 		await h.router.dispatchTask({ title: "on the mac", description: "x", endpointId: "mac" });
-		assert.equal(h.spawner.spawned.length, 1);
-		assert.equal(h.spawner.spawned[0]!.endpointId, "mac");
-		assert.equal(h.spawner.spawned[0]!.handsSocketPath, "/tmp/hands.sock");
+		assert.equal(h.runs.dispatched.length, 1);
+		assert.equal(h.runs.dispatched[0]!.hand?.endpointId, "mac");
+		assert.equal(h.runs.dispatched[0]!.hand?.root, "/work");
 		assert.equal(h.router.getTask(h.router.listTasks()[0]!.id)?.endpointId, "mac");
 	} finally {
 		await h.cleanup();
@@ -627,7 +638,7 @@ test("thread log: a dispatch and a worker's conclusion are the work thread's ent
 		assert.match((card as { uri: string }).uri, /^ui:\/\/mir\/work\?taskId=/, "the entry points at this task's card");
 		assert.equal((card as unknown as { data: { taskId: string } }).data.taskId, task.id);
 
-		await h.router.handleWorkerConclusion(task.workerId!, "the report is written");
+		await h.settle(task.workerId!, "the report is written");
 		const after = h.threadLog!.entries("work-1");
 		// Everything but the card: what the worker said, then that the thread is
 		// done. The card is asserted on its own below.
@@ -646,26 +657,6 @@ test("thread log: a dispatch and a worker's conclusion are the work thread's ent
 		assert.equal(lastCard.data.status, "done");
 		assert.equal(lastCard.data.result, "the report is written");
 		assert.equal(h.threadLog!.status("work-1"), "done");
-	} finally {
-		await h.cleanup();
-	}
-});
-
-test("thread log: a worker's stream is coalesced, not a line per token", async () => {
-	const h = await makeRouter({ threadLog: true, script: () => [] });
-	try {
-		const task = await h.router.dispatchTask({ title: "t", description: "d", threadId: "work-2" });
-		const workerId = task.workerId!;
-		h.router.handleWorkerDelta(workerId, "wor");
-		h.router.handleWorkerDelta(workerId, "king");
-		h.router.handleWorkerDelta(workerId, " on it");
-		// The conclusion flushes whatever was buffered, before its own entries.
-		await h.router.handleWorkerConclusion(workerId, "done");
-		const text = h.threadLog!
-			.entries("work-2")
-			.filter((entry) => entry.kind === "text")
-			.map((entry) => (entry as { text: string }).text);
-		assert.deepEqual(text, ["working on it", "done"]);
 	} finally {
 		await h.cleanup();
 	}
@@ -722,8 +713,12 @@ test("a chat the agent left called \"Chat\" is named from the work it did", asyn
 	try {
 		const threadId = h.threadLog!.chatThread("chat-7", "Chat");
 		h.router.submitTrigger(makeTrigger({ threadId, text: "what is going on with linear" }));
-		// The turn dispatched, so it says nothing: the card is the acknowledgement.
-		await waitFor(() => h.threadLog!.entries(threadId).some((entry) => entry.kind === "app"), 2000, "the card");
+		// Naming happens as the turn ends, which is after the card: wait for the name itself.
+		await waitFor(
+			() => h.threadLog!.entries(threadId).some((entry) => entry.kind === "title"),
+			2000,
+			"the chat named",
+		);
 
 		assert.equal(h.threadLog!.name(threadId), "List active Linear projects", "the chat is named after what it did");
 		assert.ok(
@@ -863,7 +858,7 @@ test("a conclusion in a chat is the answer: no model turn, and the chat says it 
 		const task = await h.router.dispatchTask({ title: "write the report", description: "write it", threadId, channelId: "terminal", replyTo: "evt-1" });
 		const turnsBefore = h.sessions[0]?.prompts.length ?? 0;
 
-		await h.router.handleWorkerConclusion(task.workerId!, "The report is at /tmp/report.md, 12 pages.");
+		await h.settle(task.workerId!, "The report is at /tmp/report.md, 12 pages.");
 
 		const entries = h.threadLog!.entries(threadId);
 		const texts = entries.filter((entry) => entry.kind === "text" && entry.role === "assistant");
@@ -887,7 +882,7 @@ test("a conclusion in a work thread still goes to the Router, and says the threa
 	const h = await makeRouter({ threadLog: true, script: () => [] });
 	try {
 		const task = await h.router.dispatchTask({ title: "check the build", description: "check it", threadId: "work-9" });
-		await h.router.handleWorkerConclusion(task.workerId!, "the build passes");
+		await h.settle(task.workerId!, "the build passes");
 		const entries = h.threadLog!.entries("work-9").filter((entry) => entry.kind !== "app");
 		assert.deepEqual(
 			entries.slice(1).map((entry) => (entry.kind === "text" ? entry.text : entry.kind)),
@@ -948,7 +943,7 @@ test("a dispatch writes an outstanding line, and its conclusion closes it", asyn
 		assert.equal(open[0]!.taskId, task.id);
 		assert.match(open[0]!.text, /check the lockfile/);
 
-		await h.router.handleWorkerConclusion(task.workerId!, "the lockfile is missing");
+		await h.settle(task.workerId!, "the lockfile is missing");
 		const after = h.store.listScratchpad();
 		assert.equal(after.length, 1);
 		assert.equal(after[0]!.status, "done", "the conclusion closed the line");
@@ -1043,66 +1038,35 @@ test("the tail is a budget: it keeps far more than forty lines, and says what it
 	}
 });
 
-test("a worker that never says hello fails its task, out loud, where the person is reading", async () => {
-	// The failure this is for: pm2 accepts the start, the child dies on its first
-	// import, and nothing else happens. The task says running, the worker row says
-	// busy, the thread says nothing — which is indistinguishable from quiet work,
-	// and a person watching it has no way to tell.
-	const h = await makeRouter({ threadLog: true, script: () => [], helloTimeoutMs: 40 });
+test("a Worker whose anchor fails marks the task failed, and says so where a person reads", async () => {
+	const h = await makeRouter({
+		threadLog: true,
+		script: () => [{ type: "text", text: "it could not start: no model configured" }],
+	});
 	try {
-		const threadId = h.threadLog!.chatThread("chat-hello", "Notes");
-		const task = await h.router.dispatchTask({ title: "Find your notes", description: "find them", threadId, channelId: "terminal", replyTo: "evt-9" });
+		const threadId = h.threadLog!.chatThread("chat-anchor", "Notes");
+		const task = await h.router.dispatchTask({
+			title: "Find your notes",
+			description: "find them",
+			threadId,
+			channelId: "terminal",
+			replyTo: "evt-anchor",
+		});
+		// The anchor ends without a result: the Worker never got to speak.
+		h.runs.crash(h.router.listWorkers()[0]!.id, "the worker never started: no model configured");
 
-		// No hello is sent: the worker process never reached its control socket.
 		await waitFor(() => h.store.listTasks().find((t) => t.id === task.id)?.status === "failed", 2000, "the task failed");
-
 		const failed = h.store.listTasks().find((t) => t.id === task.id)!;
-		assert.match(failed.error ?? "", /never started/);
+		assert.match(failed.error ?? "", /no model configured/);
+		// The card says it too, so a reload does not show a spinner for work that ended.
 		const entries = h.threadLog!.entries(threadId);
-		const status = entries.filter((entry) => entry.kind === "status").at(-1) as { status: string; note?: string };
-		assert.equal(status.status, "failed", "the thread says the work failed");
-		assert.match(status.note ?? "", /never started/, "and why");
-		// The card says it too, so a reload does not show a spinner for work that
-		// ended before it began.
 		const card = entries.filter((entry) => entry.kind === "app").at(-1) as unknown as { data: { status: string } };
 		assert.equal(card.data.status, "failed");
 		// And the person is told through the channel they asked on.
-		assert.ok(h.channel.replies.some((reply) => /never started/.test(reply.text)), "the channel was told");
-	} finally {
-		await h.cleanup();
-	}
-});
-
-test("a worker that says hello keeps its task", async () => {
-	const h = await makeRouter({ threadLog: true, script: () => [], helloTimeoutMs: 60 });
-	try {
-		const threadId = h.threadLog!.chatThread("chat-hello-2", "Notes");
-		const task = await h.router.dispatchTask({ title: "Find your notes", description: "find them", threadId });
-		h.router.handleWorkerHello(task.workerId!);
-		await tick(120);
-		assert.equal(h.store.listTasks().find((t) => t.id === task.id)?.status, "running", "a connected worker is not failed");
-	} finally {
-		await h.cleanup();
-	}
-});
-
-test("a worker that died before connecting is reported with the child's own words", async () => {
-	// "never started" is the symptom; the child's stderr is the cause — and when the
-	// failure is the process manager's own (pm2's fork entry not resolving in a pnpm
-	// layout), that line is the only place the reason exists.
-	const h = await makeRouter({
-		threadLog: true,
-		script: () => [],
-		helloTimeoutMs: 40,
-		workerError: "Error: Cannot find module '.../pm2/lib/ProcessContainerFork.js'",
-	});
-	try {
-		const threadId = h.threadLog!.chatThread("chat-died", "Notes");
-		const task = await h.router.dispatchTask({ title: "Find your notes", description: "find them", threadId });
-		await waitFor(() => h.store.listTasks().find((t) => t.id === task.id)?.status === "failed", 2000, "the task failed");
-		const failed = h.store.listTasks().find((t) => t.id === task.id)!;
-		assert.match(failed.error ?? "", /never started/);
-		assert.match(failed.error ?? "", /Cannot find module/, "the cause is in the words a person reads");
+		assert.ok(
+			h.channel.replies.some((reply) => /no model configured/.test(reply.text)),
+			"the channel was told",
+		);
 	} finally {
 		await h.cleanup();
 	}
@@ -1124,23 +1088,19 @@ test("a Worker's narration goes to its own thread, not the person's chat", async
 			2000,
 			"a work thread",
 		);
-		// What the Worker says while working.
-		h.router.handleWorkerDelta(task.workerId!, "I'll check the subdirectories.");
-		h.router.handleWorkerToolCall(task.workerId!, "c1", "exec", { argv: ["rg", "notes"] });
-		await tick(900); // the delta buffer flushes on a timer (750ms)
+		// What the Worker says when it is done.
+		await h.settle(task.workerId!, "I'll check the subdirectories.");
 
 		const work = h.store.listTasks().find((t) => t.id === task.id)!.workThreadId;
 		assert.ok(work !== undefined, "the task has a work thread of its own");
 		assert.notEqual(work, chat, "and it is not the chat");
 
 		const chatEntries = h.threadLog!.entries(chat);
-		assert.ok(
-			!chatEntries.some((entry) => entry.kind === "text" && entry.role === "assistant"),
-			"nothing the Worker said reached the chat",
-		);
-		assert.ok(
-			!chatEntries.some((entry) => entry.kind === "tool_call"),
-			"and neither did its tool calls",
+		// The chat gets the answer once, not the work's running commentary.
+		assert.equal(
+			chatEntries.filter((entry) => entry.kind === "text" && entry.role === "assistant").length,
+			1,
+			"the chat has the answer, once",
 		);
 		assert.ok(chatEntries.some((entry) => entry.kind === "app"), "the chat has the card");
 
@@ -1149,7 +1109,6 @@ test("a Worker's narration goes to its own thread, not the person's chat", async
 			workEntries.some((entry) => entry.kind === "text" && entry.text.includes("subdirectories")),
 			"the work thread has what the Worker said",
 		);
-		assert.ok(workEntries.some((entry) => entry.kind === "tool_call"), "and what it ran");
 	} finally {
 		await h.cleanup();
 	}
@@ -1169,7 +1128,12 @@ test("a dispatch shows both the call and the card", async () => {
 	try {
 		const chat = h.threadLog!.chatThread("chat-card", "Notes");
 		h.router.submitTrigger(makeTrigger({ threadId: chat, text: "find my notes" }));
-		await waitFor(() => h.threadLog!.entries(chat).some((entry) => entry.kind === "app"), 3000, "the card");
+		// The result is written after the card, so it is the later of the two to wait for.
+		await waitFor(
+			() => h.threadLog!.entries(chat).some((entry) => entry.kind === "tool_result"),
+			3000,
+			"the dispatch's result",
+		);
 
 		const entries = h.threadLog!.entries(chat);
 		assert.ok(entries.some((entry) => entry.kind === "app"), "the card is there");
@@ -1294,7 +1258,7 @@ test("a Worker's check runs on the same hand, and its conclusion is the answer",
 		// Its conclusion is the value the parent's tool call returns — not a message to
 		// anybody, and not a Router turn.
 		await waitFor(() => child.workerId !== undefined, 2000, "the check has a worker");
-		await h.router.handleWorkerConclusion(child.workerId!, "3 TODOs, all in docs/");
+		await h.settle(child.workerId!, "3 TODOs, all in docs/");
 		const settled = await Promise.race([answer, tick(50).then(() => undefined)]);
 		assert.deepEqual(settled, { ok: true, text: "3 TODOs, all in docs/" });
 		assert.equal(h.router.getTask(child.id)?.status, "done");
@@ -1321,41 +1285,12 @@ test("a check cannot dispatch a check", async () => {
 	}
 });
 
-test("a worker that streamed its answer does not say it again as a conclusion", async () => {
-	const h = await makeRouter({ threadLog: true });
-	try {
-		const chat = h.threadLog!.chatThread("chat-stream", "A chat");
-		const task = await h.router.dispatchTask({ title: "Say it once", description: "answer", threadId: chat });
-		const workerId = task.workerId!;
-		await waitFor(() => h.router.getTask(task.id)?.workThreadId !== undefined, 2000, "the work thread exists");
-		const workThread = h.router.getTask(task.id)!.workThreadId!;
-
-		// The stream: the answer, in two chunks.
-		h.router.handleWorkerDelta(workerId, "The files are ");
-		h.router.handleWorkerDelta(workerId, "a.md and b.md.");
-		await tick(900); // let the delta flush timer write what was streamed
-		await h.router.handleWorkerConclusion(workerId, "The files are a.md and b.md.");
-
-		const said = (h.threadLog!.entries(workThread) ?? [])
-			.filter((entry) => entry.kind === "text" && entry.role === "assistant")
-			.map((entry) => (entry as { text: string }).text)
-			.join("");
-		assert.equal(said.match(/a\.md and b\.md/g)?.length, 1, "the answer is in the log once");
-		assert.ok(
-			(h.threadLog!.entries(workThread) ?? []).some((entry) => entry.kind === "status" && entry.status === "done"),
-			"and the thread still says the worker finished",
-		);
-	} finally {
-		await h.cleanup();
-	}
-});
-
 test("a task has one card in a thread, and its state is refreshed in place", async () => {
 	const h = await makeRouter({ threadLog: true });
 	try {
 		const chat = h.threadLog!.chatThread("chat-one", "A chat");
 		const task = await h.router.dispatchTask({ title: "Do the thing", description: "it", threadId: chat });
-		await h.router.handleWorkerConclusion(task.workerId!, "done: it is done");
+		await h.settle(task.workerId!, "done: it is done");
 		const cards = (h.threadLog!.entries(chat) ?? []).filter((entry) => entry.kind === "app");
 		assert.equal(cards.length, 1, "one card, not one per state change");
 		const card = cards[0] as unknown as { data: { status: string } };
@@ -1365,7 +1300,7 @@ test("a task has one card in a thread, and its state is refreshed in place", asy
 	}
 });
 
-test("an unflushed stream does not swallow the conclusion", async () => {
+test("a Worker's answer reaches its work thread once", async () => {
 	const h = await makeRouter({ threadLog: true });
 	try {
 		const chat = h.threadLog!.chatThread("chat-unflushed", "A chat");
@@ -1374,9 +1309,7 @@ test("an unflushed stream does not swallow the conclusion", async () => {
 		await waitFor(() => h.router.getTask(task.id)?.workThreadId !== undefined, 2000, "the work thread exists");
 		const workThread = h.router.getTask(task.id)!.workThreadId!;
 
-		// The stream never flushed: the conclusion arrives first.
-		h.router.handleWorkerDelta(workerId, "The answer is 42.");
-		await h.router.handleWorkerConclusion(workerId, "The answer is 42.");
+		await h.settle(workerId, "The answer is 42.");
 
 		const said = (h.threadLog!.entries(workThread) ?? [])
 			.filter((entry) => entry.kind === "text" && entry.role === "assistant")
@@ -1417,24 +1350,36 @@ test("the Router is told which hand this conversation runs on, by name", async (
 	}
 });
 
-test("a thread records which machine did the work", async () => {
-	const h = await makeRouter({ threadLog: true });
+test("a task records which machine did the work", async () => {
+	const h = await makeRouter({
+		threadLog: true,
+		hands: {
+			socketPath: "/tmp/none.sock",
+			listHands: () => [
+				{
+					endpointId: "space:ano",
+					name: "Ano",
+					connected: true,
+					kind: "remote" as const,
+					capabilities: { exec: true, shell: false, fs: "rw" as const, git: true },
+					policy: { roots: ["/spaces/ano"], allow: [], maxConcurrent: 2 },
+					running: 0,
+				},
+			],
+		},
+	});
 	try {
 		const chat = h.threadLog!.chatThread("chat-hand", "A chat");
-		const task = await h.router.dispatchTask({ title: "Read the folder", description: "list it", threadId: chat });
-		const workerId = task.workerId!;
-		await waitFor(() => h.router.getTask(task.id)?.workThreadId !== undefined, 2000, "the work thread exists");
-		const workThread = h.router.getTask(task.id)!.workThreadId!;
-
-		h.router.handleWorkerToolCall(workerId, "call-1", "list_dir", { path: "." });
-		h.router.handleWorkerToolResult(workerId, "call-1", false, {
-			content: [{ type: "text", text: "ok" }],
-			details: { ok: true, endpointId: "space:ano", op: "list_dir" },
+		const task = await h.router.dispatchTask({
+			title: "Read the folder",
+			description: "list it",
+			threadId: chat,
+			endpointId: "space:ano",
 		});
-
-		const hand = (h.threadLog!.entries(workThread) ?? []).find((entry) => entry.kind === "hand");
-		assert.ok(hand !== undefined, "the thread says where the work ran");
-		assert.equal((hand as { endpointId: string }).endpointId, "space:ano");
+		// Where it ran is the task's own fact, and the Worker's conversation says the same.
+		assert.equal(h.store.getTask(task.id)?.endpointId, "space:ano");
+		assert.equal(h.runs.dispatched[0]!.hand?.endpointId, "space:ano");
+		assert.equal(h.runs.dispatched[0]!.hand?.root, "/spaces/ano");
 	} finally {
 		await h.cleanup();
 	}

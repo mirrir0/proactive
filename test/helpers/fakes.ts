@@ -1,6 +1,5 @@
 /**
- * Test doubles for the system's outer edges: process spawning, channels, and
- * temporary state directories.
+ * Test doubles for the system's outer edges: channels, and temporary state directories.
  */
 
 import fs from "node:fs";
@@ -15,7 +14,6 @@ import type {
 	ReplyRecorder,
 } from "../../src/channels/types.ts";
 import { makeResponseTool } from "../../src/channels/tool.ts";
-import type { WorkerProcessInfo, WorkerSpec, WorkerSpawner } from "../../src/process-manager.ts";
 import type { Trigger } from "../../src/types.ts";
 
 export function tmpDir(prefix = "mir-test-"): string {
@@ -26,42 +24,6 @@ export function rmDir(dir: string): void {
 	fs.rmSync(dir, { recursive: true, force: true });
 }
 
-/** A WorkerSpawner that records what the Router asked for. */
-export class FakeSpawner implements WorkerSpawner {
-	readonly spawned: WorkerSpec[] = [];
-	readonly killed: string[] = [];
-	/** When set, the next spawn rejects with this message. */
-	failNextWith: string | null = null;
-	/** What the process manager says a dead worker died of, for the diagnostics path. */
-	workerError: string | undefined;
-	disconnected = false;
-
-	async spawnWorker(spec: WorkerSpec): Promise<string> {
-		if (this.failNextWith) {
-			const message = this.failNextWith;
-			this.failNextWith = null;
-			throw new Error(message);
-		}
-		this.spawned.push(spec);
-		return `mir-worker-${spec.taskId}`;
-	}
-
-	async killWorker(taskId: string): Promise<void> {
-		this.killed.push(taskId);
-	}
-
-	lastWorkerError(_taskId: string): string | undefined {
-		return this.workerError;
-	}
-
-	async listWorkers(): Promise<WorkerProcessInfo[]> {
-		return this.spawned.map((s) => ({ name: `mir-worker-${s.taskId}`, status: "online" }));
-	}
-
-	async disconnect(): Promise<void> {
-		this.disconnected = true;
-	}
-}
 
 /** A channel that records replies instead of sending them anywhere. */
 export class RecordingChannel implements Channel {

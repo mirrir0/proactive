@@ -12,6 +12,8 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { AgentSessionLike, SessionFactory } from "../../src/session.ts";
 import type { RunSeam } from "../../src/run.ts";
+import type { WorkerTaskInput, WorkerTaskResult } from "../../src/worker-task.ts";
+import type { ConversationId, TaskId, TaskOutcome } from "@earendil-works/pi-durable";
 
 export type Step =
 	| { type: "text"; text: string }
@@ -194,13 +196,45 @@ export function scriptedFactory(options: ScriptedSessionOptions): {
  * The run seam over scripted sessions: one session per Thread, so `prompts`, `calls` and `tools`
  * stay the observables a test asserts on, and a run reports its answer rather than its deltas.
  */
-export function scriptedRuns(options: ScriptedSessionOptions): {
+export interface ScriptedRuns {
 	runs: RunSeam;
 	sessions: ScriptedSession[];
 	/** The instructions the Router handed over, which is the run's system prompt. */
 	readonly handed: { instructions: string };
 	useTools: (tools: ToolDefinition[], instructions?: string) => void;
-} {
+	/** What the Router dispatched, in order: the brief, the agent, and the hand. */
+	readonly dispatched: WorkerTaskInput[];
+	/** Anchors the Router stopped. */
+	readonly stopped: string[];
+	/** Text the pass-through path delivered into a Worker. */
+	readonly steered: Array<{ anchorId: string; text: string }>;
+	/** The Worker's answer, as its transcript would hold it. Resolves the Router's wait. */
+	settle: (anchorId: string, text: string) => void;
+	/** A Worker that ended without an answer. */
+	fail: (anchorId: string, reason: string) => void;
+	/** The anchor itself failed, so the Worker never spoke. */
+	crash: (anchorId: string, reason: string) => void;
+	/** The next dispatch is refused, as a run layer that cannot start one would. */
+	failNextWith: string | undefined;
+}
+
+interface FakeWorker {
+	anchorId: number;
+	conversationId: number;
+	input: WorkerTaskInput;
+	done: Promise<TaskOutcome<WorkerTaskResult>>;
+	resolve: (outcome: TaskOutcome<WorkerTaskResult>) => void;
+	reject: (error: Error) => void;
+}
+
+export function scriptedRuns(options: ScriptedSessionOptions): ScriptedRuns {
+	const dispatched: WorkerTaskInput[] = [];
+	const stopped: string[] = [];
+	const steered: Array<{ anchorId: string; text: string }> = [];
+	const answers = new Map<number, string>();
+	const workers = new Map<number, FakeWorker>();
+	let anchors = 0;
+	let failNextWith: string | undefined;
 	const sessions: ScriptedSession[] = [];
 	const byKey = new Map<string, ScriptedSession>();
 	const handed = { instructions: "" };
@@ -229,11 +263,88 @@ export function scriptedRuns(options: ScriptedSessionOptions): {
 		async dispose() {
 			for (const session of byKey.values()) await session.dispose();
 		},
+		// A dispatch returns at once and the Router waits separately, which is the whole point of
+		// the background anchor: the fake has to be able to answer later than the dispatch.
+		async dispatchWorker(_threadId, input) {
+			if (failNextWith !== undefined) {
+				const reason = failNextWith;
+				failNextWith = undefined;
+				throw new Error(reason);
+			}
+			anchors += 1;
+			const anchorId = anchors;
+			const conversationId = anchors;
+			dispatched.push(input);
+			let resolve!: (outcome: TaskOutcome<WorkerTaskResult>) => void;
+			let reject!: (error: Error) => void;
+			const done = new Promise<TaskOutcome<WorkerTaskResult>>((r, j) => {
+				resolve = r;
+				reject = j;
+			});
+			workers.set(anchorId, { anchorId, conversationId, input, done, resolve, reject });
+			return anchorId as TaskId<WorkerTaskResult>;
+		},
+		async waitWorker(anchorId) {
+			const worker = workers.get(anchorId);
+			if (worker === undefined) throw new Error(`no such anchor: ${String(anchorId)}`);
+			return await worker.done;
+		},
+		async stopWorker(anchorId) {
+			stopped.push(String(anchorId));
+			workers.get(anchorId)?.resolve({ status: "aborted", reason: "stopped" });
+		},
+		async workerConversationOf(anchorId) {
+			return workers.get(anchorId)?.conversationId as ConversationId | undefined;
+		},
+		async steerWorker(anchorId, text) {
+			steered.push({ anchorId: String(anchorId), text });
+			return true;
+		},
+		async markEventFor() {},
+		async answerOf(conversationId) {
+			return answers.get(conversationId) ?? "";
+		},
 	};
 	return {
 		runs,
 		sessions,
 		handed,
+		dispatched,
+		stopped,
+		steered,
+		settle: (anchorId, text) => {
+			const worker = workers.get(Number(anchorId));
+			if (worker === undefined) throw new Error(`no such anchor: ${anchorId}`);
+			answers.set(worker.conversationId, text);
+			worker.resolve({
+				status: "completed",
+				result: { taskId: worker.input.taskId, conversationId: worker.conversationId as ConversationId, status: "done" },
+			});
+		},
+		crash: (anchorId, reason) => {
+			const worker = workers.get(Number(anchorId));
+			if (worker === undefined) throw new Error(`no such anchor: ${anchorId}`);
+			worker.reject(new Error(reason));
+		},
+		get failNextWith() {
+			return failNextWith;
+		},
+		set failNextWith(reason: string | undefined) {
+			failNextWith = reason;
+		},
+		fail: (anchorId, reason) => {
+			const worker = workers.get(Number(anchorId));
+			if (worker === undefined) throw new Error(`no such anchor: ${anchorId}`);
+			worker.resolve({
+				status: "completed",
+				result: {
+					taskId: worker.input.taskId,
+					conversationId: worker.conversationId as ConversationId,
+					status: "failed",
+					reason,
+				},
+			});
+		},
 		useTools: (next, instructions) => {
 			tools = next;
 			if (instructions !== undefined) handed.instructions = instructions;

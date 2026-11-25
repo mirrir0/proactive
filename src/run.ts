@@ -14,6 +14,9 @@
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { markStopped, runKeyOf } from "./run-doc.ts";
+import { WorkerTask, workerConversationOf, type WorkerTaskInput, type WorkerTaskResult } from "./worker-task.ts";
+import { EventDoc, createWorkerTools, type WorkerControls } from "./worker-tools.ts";
+import { CodingTools } from "@earendil-works/pi-durable/tools";
 import {
 	AssistantEntry,
 	Harness,
@@ -26,6 +29,8 @@ import {
 	type LiveState,
 	type ModelRef,
 	type Storage,
+	type TaskId,
+	type TaskOutcome,
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import type { Models } from "@earendil-works/pi-ai";
@@ -50,6 +55,8 @@ export interface RunLayerOptions {
 	links?: RunLinks;
 	/** The environment a conversation runs in: its hand, or nothing (ADR 0008). */
 	env?: HarnessOptions["env"];
+	/** What a Worker's control tools may ask of the Router. Absent: a Worker has no such tools. */
+	controls?: WorkerControls;
 }
 
 /** Thread → conversation, so a run lands in the same transcript next time. */
@@ -66,6 +73,20 @@ export interface RunSeam {
 	steer(threadId: string, input: string): Promise<boolean>;
 	/** Stop this Thread's run. */
 	abort(threadId: string): Promise<void>;
+	/** Start a Worker: a background anchor in `threadId`'s conversation that owns the Worker's own. */
+	dispatchWorker(threadId: string, input: WorkerTaskInput): Promise<TaskId<WorkerTaskResult>>;
+	/** Resolve when the Worker's run ends, with what it ended as. */
+	waitWorker(anchorId: TaskId<WorkerTaskResult>): Promise<TaskOutcome<WorkerTaskResult>>;
+	/** Stop a Worker and everything it owns. */
+	stopWorker(anchorId: TaskId): Promise<void>;
+	/** The Worker's own conversation, once its anchor has prepared one. */
+	workerConversationOf(anchorId: TaskId): Promise<ConversationId | undefined>;
+	/** Deliver an event into the Worker's conversation, starting its run when it is idle. */
+	steerWorker(anchorId: TaskId, text: string): Promise<boolean>;
+	/** Record which event that was, so the Worker's `release_event` can name it. */
+	markEventFor(anchorId: TaskId, eventId: string, threadId: string): Promise<void>;
+	/** The words a Worker finished with: one entry, not a stream of deltas. */
+	answerOf(conversationId: ConversationId): Promise<string>;
 	dispose(): Promise<void>;
 }
 
@@ -94,6 +115,13 @@ export class RunLayer implements RunSeam {
 
 	static async open(options: RunLayerOptions): Promise<RunLayer> {
 		const registry = createRegistry();
+		// The built-in file and shell tools: they reach the machine through the conversation's env,
+		// which is its hand. A conversation with no hand simply has no files.
+		registry.install(CodingTools);
+		registry.install(defineExtension({ name: "mir.workers", tasks: [WorkerTask] }));
+		if (options.controls !== undefined) {
+			registry.install(defineExtension({ name: "mir.worker-tools", tools: createWorkerTools(options.controls) }));
+		}
 		if (options.tools !== undefined && options.tools.length > 0) {
 			registry.install(defineExtension({ name: "mir", tools: [...options.tools] }));
 		}
@@ -184,6 +212,60 @@ export class RunLayer implements RunSeam {
 		const id = this.links.get(threadId);
 		if (id === undefined) return undefined;
 		return await this.harness.snapshot(LiveDoc, id, this.context);
+	}
+
+	/** One dispatch: a background anchor, so a stop in this chat does not reach the work (ADR 0008). */
+	async dispatchWorker(threadId: string, input: WorkerTaskInput): Promise<TaskId<WorkerTaskResult>> {
+		const parent = await this.conversationFor(threadId);
+		return await parent.commit(
+			(tx) =>
+				tx.createTask(WorkerTask, input, {
+					ownership: { kind: "conversation" },
+					// The only ownership that may be background, and the reason a dispatch returns at once.
+					background: true,
+				}),
+			this.context,
+		);
+	}
+
+	async waitWorker(anchorId: TaskId<WorkerTaskResult>): Promise<TaskOutcome<WorkerTaskResult>> {
+		const settled = await this.harness.waitForTask(anchorId, this.context);
+		return settled.state.outcome;
+	}
+
+	async stopWorker(anchorId: TaskId): Promise<void> {
+		await this.harness.abortTask(anchorId, this.context).catch(() => {});
+	}
+
+	async workerConversationOf(anchorId: TaskId): Promise<ConversationId | undefined> {
+		const record = await this.harness.getTask(anchorId, this.context);
+		return record === undefined ? undefined : workerConversationOf(record);
+	}
+
+	async steerWorker(anchorId: TaskId, text: string): Promise<boolean> {
+		const id = await this.workerConversationOf(anchorId);
+		if (id === undefined) return false;
+		const conversation = await this.harness.conversation(id, this.context);
+		if (conversation === undefined) return false;
+		await conversation.submit({ type: "input", content: text }, this.context).catch(() => undefined);
+		return true;
+	}
+
+	async markEventFor(anchorId: TaskId, eventId: string, threadId: string): Promise<void> {
+		const id = await this.workerConversationOf(anchorId);
+		if (id === undefined) return;
+		const conversation = await this.harness.conversation(id, this.context);
+		if (conversation === undefined) return;
+		await conversation.commit(async (tx) => {
+			const doc = await tx.doc(EventDoc, id);
+			doc.eventId = eventId;
+			doc.threadId = threadId;
+		}, this.context);
+	}
+
+	async answerOf(conversationId: ConversationId): Promise<string> {
+		const conversation = await this.harness.conversation(conversationId, this.context);
+		return conversation === undefined ? "" : await this.lastWords(conversation);
 	}
 
 	async dispose(): Promise<void> {

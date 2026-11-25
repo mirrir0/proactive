@@ -33,7 +33,9 @@ import {
 	type BrainRole,
 } from "../src/skills.ts";
 import { ROUTER_TOOL_NAMES, ROUTER_INVARIANTS } from "../src/router.ts";
-import { WORKER_TOOL_NAMES, WORKER_INVARIANTS, createAgentTools } from "../src/worker.ts";
+import { WORKER_TOOL_NAMES, WORKER_INVARIANTS } from "../src/worker-task.ts";
+import { createWorkerTools } from "../src/worker-tools.ts";
+import { execTool } from "../src/hand-tools.ts";
 import { createHandTools } from "../src/hands/tools.ts";
 
 function tempDir(prefix = "mir-skills-"): string {
@@ -303,24 +305,33 @@ function longestSharedRun(a: string, b: string, minWords: number): string | unde
 	return undefined;
 }
 
-test("the Worker's declared tools are the ones its factories build", async () => {
+test("the Worker's declared tools are the ones its registry installs", async () => {
 	// The other half of the loop: WORKER_TOOL_NAMES is what `hands` and `subagents` are held
-	// to, so it must be a subset of what the Worker can actually be offered. Capabilities and
-	// the tool policy narrow the set at spawn; nothing may add to it.
-	const channel = {
+	// to, so it must be a subset of what the Worker can actually be offered. The hand's
+	// capabilities narrow the set when the conversation is configured; nothing may add to it.
+	const controls = {
+		release: () => false,
+		unsubscribe: () => {},
+		message: async () => ({ ok: true }),
+		stopChild: async () => ({ ok: true }),
 		dispatchChild: async () => ({ ok: true, text: "" }),
-		message: () => {},
-		stopTask: async () => ({ ok: true }),
 	};
-	const agentTools = createAgentTools(channel, { taskId: "task-1", canDispatch: true });
-	const handTools = createHandTools({ client: { execute: async () => ({ ok: true }) } as never });
+	const built = [
+		// The library's file and shell tools, which reach the machine through the hand.
+		"read",
+		"write",
+		"edit",
+		"bash",
+		execTool.name,
+		...createWorkerTools(controls).map((tool) => tool.name),
+		"use_skill",
+	];
 	const declared: readonly string[] = WORKER_TOOL_NAMES;
-	const built = [...agentTools, ...handTools].map((tool) => String(tool.name));
 	for (const name of built) {
-		assert.ok(declared.includes(name), `the Worker builds \`${name}\`, which is not declared`);
+		assert.ok(declared.includes(name), `the Worker is offered \`${name}\`, which is not declared`);
 	}
 	// And the ones the skills rely on are in the built set, not merely declared.
-	for (const name of ["exec", "read_file", "list_hands", "dispatch_task", "message"]) {
-		assert.ok(built.includes(name), `the Worker does not build \`${name}\`, which its skills name`);
+	for (const name of ["exec", "read", "write", "edit", "dispatch_task", "message"]) {
+		assert.ok(built.includes(name), `the Worker does not have \`${name}\`, which its skills name`);
 	}
 });

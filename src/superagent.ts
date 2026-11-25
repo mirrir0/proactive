@@ -15,8 +15,6 @@ import { ThreadManager } from "./thread.ts";
 import { TriggerSystem, resolvePolicies } from "./trigger.ts";
 import { RouterLayer } from "./router.ts";
 import { Watchdog } from "./watchdog.ts";
-import { ControlServer } from "./ipc.ts";
-import { ProcessManager, type WorkerSpawner } from "./process-manager.ts";
 import { McpConfigWatcher } from "./mcp-watcher.ts";
 import type { McpConfig } from "./mcp.ts";
 import {
@@ -51,7 +49,6 @@ import type { HarnessOptions } from "@earendil-works/pi-durable";
 
 export interface SuperAgentDeps {
 	channels: Channel[];
-	processManager?: WorkerSpawner;
 	onTurnComplete?: () => void;
 	/** Injectable run layer (tests): the production one opens a Harness over the daemon's storage. */
 	runs?: RunFactory;
@@ -71,10 +68,8 @@ export class SuperAgent {
 	private readonly context: ContextManager;
 	private readonly threads: ThreadManager;
 	private triggerSystem!: TriggerSystem;
-	private readonly processManager: WorkerSpawner;
 	private router: RouterLayer | null = null;
 	private watchdog: Watchdog | null = null;
-	private control: ControlServer | null = null;
 	private mcpWatcher: McpConfigWatcher | null = null;
 	/** Unsubscribes this brain from the stack's MCP answers, when that is the source. */
 	private stopMcpServers: (() => void) | null = null;
@@ -128,8 +123,6 @@ export class SuperAgent {
 		this.triggerSystem = new TriggerSystem(this.threads, {
 			policies: resolvePolicies(this.config.triggerPolicies),
 		});
-		this.processManager =
-			deps.processManager ?? new ProcessManager(join(this.config.stateDir, "specs"));
 		this._onTurnComplete = deps.onTurnComplete ?? null;
 	}
 
@@ -210,87 +203,6 @@ export class SuperAgent {
 
 		if (this.started) return;
 		this.started = true;
-
-		// Control channel: workers connect here and report back.
-		this.control = new ControlServer(this.config.socketPath, {
-			onWorkerMessage: (workerId, msg) => {
-				switch (msg.type) {
-					case "hello":
-						this.router?.handleWorkerHello(workerId);
-						break;
-					case "status":
-					case "heartbeat":
-						this.router?.handleWorkerStatus(workerId, msg.status, msg.progress);
-						break;
-					case "conclusion":
-						void this.router
-							?.handleWorkerConclusion(workerId, msg.text)
-							.catch((err: unknown) =>
-								log.warn("could not deliver a conclusion", { worker: workerId, error: (err as Error).message }),
-							);
-						break;
-					case "release":
-						this.router?.handleWorkerRelease(workerId, msg.eventId, msg.reason);
-						break;
-					case "unsubscribe":
-						this.router?.handleWorkerUnsubscribe(workerId, msg.threadId, msg.reason);
-						break;
-					case "mcp_catalog":
-						this.mergeMcpCatalog(msg);
-						break;
-					case "tool_call":
-						this.router?.handleWorkerToolCall(workerId, msg.toolCallId, msg.toolName, msg.args);
-						break;
-					case "tool_result":
-						this.router?.handleWorkerToolResult(workerId, msg.toolCallId, msg.isError, msg.result);
-						break;
-					case "dispatch_child": {
-						// A Worker asked for a check and is blocked on the answer. The task it
-						// belongs to is the parent — not the worker id, which is a process.
-						const parent = this.router?.taskForWorker(workerId);
-						if (parent === undefined) {
-							this.control?.sendChildResult(workerId, msg.requestId, false, "this worker has no task");
-							break;
-						}
-						void this.router!
-							.dispatchChildTask(parent.id, {
-								title: msg.title,
-								description: msg.description,
-								...(msg.instructions === undefined ? {} : { instructions: msg.instructions }),
-							})
-							.then((answer) => this.control?.sendChildResult(workerId, msg.requestId, answer.ok, answer.text))
-							.catch((err: unknown) =>
-								this.control?.sendChildResult(workerId, msg.requestId, false, (err as Error).message),
-							);
-						break;
-					}
-					case "stop_child":
-						void this.router
-							?.stopChild(workerId, msg.taskId)
-							.then((result) => this.control?.sendStopResult(workerId, msg.requestId, result.ok, result.error))
-							.catch((err: unknown) =>
-								this.control?.sendStopResult(workerId, msg.requestId, false, (err as Error).message),
-							);
-						break;
-					case "message": {
-						const result = this.router?.routeMessage(workerId, msg.to, redactSecrets(msg.text));
-						if (result !== undefined && !result.ok) {
-							log.info("a message between agents was not delivered", { to: msg.to, error: result.error });
-						}
-						break;
-					}
-					case "delta":
-						// A worker never talks to a user directly — but its thread does, so
-						// its output is the thread's log, coalesced (handleWorkerDelta).
-						this.router?.handleWorkerDelta(workerId, redactSecrets(msg.text));
-						break;
-				}
-			},
-			onWorkerDisconnect: (workerId) => {
-				this.router?.handleWorkerDisconnect(workerId);
-			},
-		});
-		await this.control.start();
 
 		// Hands: the execution environments tasks run on. Registered before the
 		// Router so the first dispatch already sees them.
@@ -413,19 +325,19 @@ export class SuperAgent {
 		}
 
 		// Before a task can fail on it: whether this machine can start a worker at all.
-		if (this.processManager instanceof ProcessManager) this.processManager.preflight();
 
 		this.router = await RouterLayer.create({
 			// The run layer closes over the Router's tools, so the Router makes it; this is
 			// where a durable Harness over the daemon's own storage comes from.
-			runs: async (tools, instructions) => {
-				if (this.deps.runs !== undefined) return this.deps.runs(tools, instructions);
+			runs: async (tools, instructions, controls) => {
+				if (this.deps.runs !== undefined) return this.deps.runs(tools, instructions, controls);
 				const runs = await RunLayer.open({
 					storage: await openNodeSqliteStorage(join(this.config.stateDir, "runs.sqlite")),
 					models: this.modelRuntime,
 					model: { provider: this.model.provider, modelId: this.model.id },
 					tools: toRunTools(tools),
 					instructions,
+					controls,
 					...(this.config.routerTurnTimeoutMs > 0 ? { streamTimeoutMs: this.config.routerTurnTimeoutMs } : {}),
 					// A conversation runs where its `mir.hand` says; a conversation with none has no files.
 					...(this.config.hands.enabled ? { env: this.handEnv } : {}),
@@ -436,16 +348,9 @@ export class SuperAgent {
 			context: this.context,
 			threads: this.threads,
 			channels: this.channels(),
-			processManager: this.processManager,
 			store: this.store,
 			onTurnComplete: this._onTurnComplete ?? (() => {}),
 			getMcpCatalog: () => [...this.mcpCatalog.values()],
-			control: {
-				abort: (workerId, reason) => this.control?.abort(workerId, reason) ?? false,
-				isConnected: (workerId) => this.control?.isConnected(workerId) ?? false,
-			},
-			sendEventToWorker: (workerId, event) => this.control?.sendEvent(workerId, event) ?? false,
-			sendToWorker: (workerId, from, text) => this.control?.sendMessage(workerId, from, text) ?? false,
 			mcpServers: this.config.mcpServers,
 			hands: this.handsHub
 				? {
@@ -462,10 +367,10 @@ export class SuperAgent {
 // Now, not at the next tick: a log pane that lags is a log pane somebody refreshes.
 				this.dashboard?.publish(threadId, entry);
 			},
-			onOrphanedWorker: (workerId, taskId) => {
-				log.warn("orphaned worker from previous daemon generation", { worker: workerId, task: taskId });
-				void this.processManager.killWorker(taskId).catch(() => {});
-			},
+			modelRef: (fast) => ({
+				provider: String(this.model.provider),
+				modelId: fast ? this.config.fastModelId : this.config.modelId,
+			}),
 		});
 
 		this.watchdog = await Watchdog.create({
@@ -543,7 +448,6 @@ export class SuperAgent {
 	private refreshGauges(): void {
 		const counts = this.store.counts();
 		for (const [name, value] of Object.entries(counts)) metrics.gauge(`mir_store_${name}`, value);
-		if (this.control) metrics.gauge("mir_worker_connections", this.control.connectionCount());
 		if (this.router) {
 			const status = this.router.status();
 			metrics.gauge("mir_router_queue_depth", status.queueDepth);
@@ -595,24 +499,12 @@ export class SuperAgent {
 				if (entry.server === server) this.mcpCatalog.delete(name);
 			}
 		}
-		const text = formatMcpChangedText(diff);
-		const sent =
-			this.control?.broadcast({
-				type: "system",
-				kind: "mcp_changed",
-				text,
-				added: diff.added,
-				removed: diff.removed,
-				changed: diff.changed,
-				failed: diff.failed,
-				...(config === undefined ? {} : { config }),
-			}) ?? 0;
-		log.info("mcp config change broadcast", {
-			workers: sent,
+		log.info("mcp config changed", {
 			added: diff.added,
 			removed: diff.removed,
 			changed: diff.changed,
 			failed: diff.failed,
+			...(config === undefined ? {} : { servers: Object.keys(config.mcpServers) }),
 		});
 	}
 
@@ -691,17 +583,17 @@ export class SuperAgent {
 			if (workerTargets.length > 0) {
 				let delivered = 0;
 				for (const target of workerTargets) {
-					const workerId = target.slice("worker:".length);
-					if (this.control?.sendEvent(workerId, event)) {
+					const taskId = target.slice("worker:".length);
+					if (await this.router.deliverEventToWorker(taskId, event)) {
 						delivered++;
 					} else {
 						// Worker is gone: drop the stale subscription so the next event
 						// cold-starts at the Router instead of vanishing.
 						log.warn("subscribed worker unreachable; unsubscribing", {
-							worker: workerId,
+							task: taskId,
 							thread: route.thread.id,
 						});
-						this.threads.unsubscribe(workerId, route.thread.id);
+						this.threads.unsubscribe(taskId, route.thread.id);
 					}
 				}
 				if (delivered > 0) {
@@ -840,10 +732,6 @@ export class SuperAgent {
 	listWorkers() {
 		return this.router?.listWorkers() ?? [];
 	}
-	getProcessManager(): WorkerSpawner {
-		return this.processManager;
-	}
-
 	/** Unix socket brains use to reach the hands hub. */
 	handsSocketPath(): string {
 		return this.config.hands.socketPath || join(this.config.stateDir, "hands.sock");
@@ -1001,8 +889,6 @@ export class SuperAgent {
 		this.stopMcpServers = null;
 		this.config.mcpServers?.stop();
 		await this.router?.dispose();
-		await this.control?.stop();
-		await this.processManager.disconnect();
 		await this.metricsServer?.close();
 		this.metricsServer = null;
 		this.store.close();

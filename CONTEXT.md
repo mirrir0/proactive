@@ -12,9 +12,11 @@ many places, working several tasks at once. Not a single session.
 coordination point. It talks to humans (through Channels) and **dispatches**
 tasks. It never executes a task itself.
 
-**Worker** — a context-isolated agent dedicated to one task. It has the execution
-tools its **Capabilities** grant. It never talks to a human directly; it reports
-conclusions to the Router, which decides what the user sees.
+**Worker** — a **Conversation** dedicated to one task, owned by a background anchor
+task in the Router's conversation. It has the tools its **Capabilities** grant, and
+its files are the **Hand** its conversation names. It never talks to a human
+directly: its conclusion is the assistant entry it finished with, and the Router
+decides what the user sees.
 
 **Task** — a unit of work handed to a Worker: an identity, a title, a
 description, an owning Thread (optional), and a status
@@ -253,26 +255,22 @@ rather than failing later at bind time.
 
 ## Processes
 
-**Daemon** (`mir-daemon`) — the pm2-managed process that runs the Router, the
-Watchdog, the Channel listeners and the control server. It does not run Workers.
+**Daemon** (`mir-daemon`) — the one pm2-managed process. It runs the Router, the
+Watchdog, the Channel listeners, the Harness and every Worker. There is no second
+process: a Worker is a Conversation inside it (ADR 0008).
 
-**Worker process** (`mir-worker-<taskId>`) — one pm2-managed OS process per Task.
-Spawned by the daemon, reports back over the control channel, exits when
-finished. Its spec arrives as a `0600` file path, never inline in the
-environment.
+**Anchor task** — the background task a dispatch creates in the Router's
+conversation. It owns the Worker's conversation, so a stop in the Router's chat
+does not reach the work and a restart resumes it. It is `background`, which is
+only available to a conversation-owned task.
 
-**Control channel** — the daemon↔worker link (a local socket, newline-delimited
-JSON, versioned): `hello`, `status`, `heartbeat`, `conclusion`, `delta`,
-`mcp_catalog`, `release`, `unsubscribe` (worker→daemon); `event`, `abort`,
-`system` (daemon→worker).
-
-**Heartbeat** — a liveness message independent of turn progress. A Worker sends
-it on a timer even while a long tool call runs, so "busy" and "stuck" are
-distinguishable.
+**Liveness** — there is no heartbeat and no control channel. `pi.live` is the
+record of what a run is doing, and a task that has made no progress is what the
+**Watchdog** looks for instead of a stale heartbeat.
 
 **Watchdog** — an independent control loop with **its own agent session**. It
-first applies deterministic recovery (a stale heartbeat means stop the task; a
-Router turn past its budget means abort it), then — only if something needs
+first applies deterministic recovery (a task that has stopped making progress is
+stopped; a Router turn past its budget is aborted), then — only if something needs
 judgement — asks its model, with tools to stop/retry tasks, adjust trigger
 policies, and record an incident.
 
@@ -283,20 +281,19 @@ in WAL mode; `MIR_STATE_DIR` defaults to the *data* directory, not the state
 one). Tables: `events` (trigger log), `tasks`, `workers`, `threads`,
 `thread_entries`, `subscriptions`, `objects` (spilled context), `scratchpad`,
 `endpoints` (hands), `work_items` (hand audit). It is the source of truth; the
-Router's maps are caches. A Worker keeps its own `workers.sqlite` under its
-state directory.
+Router's maps are caches. `workers` is no longer written: a Worker is an anchor
+task, and the task row carries its anchor id.
+
+**The Harness's database** — `$MIR_STATE_DIR/runs.sqlite`, the pi-durable storage
+holding every conversation's transcript, its submissions, its tasks and its
+documents (`pi.live`, `pi.inbox`, `mir.run`, `mir.hand`, `mir.task`). It is the
+second durable store, and nothing prunes it: the library has no delete path, so
+growth is accepted and `mir_runs_db_bytes` makes it observable (ADR 0009).
 
 **Trigger log** — the `events` table. `id` is the primary key, so re-delivery is
 idempotent (at-least-once input). Events left `pending` by a crash are replayed
 at boot; terminal events are pruned by retention.
 
-**WorkerStateStore** — the shared per-worker SQLite (`workers.sqlite`, WAL) that
-holds each Task's own record of its status/result, written by the Worker process
-itself.
-
-**Per-worker session files** — each Worker keeps its own pi-coding-agent session
-file at `worker-state/sessions/worker-<taskId>.jsonl`. The session is
-file-backed from the first run.
 
 ## Context
 
@@ -346,6 +343,12 @@ instrument a change to the Router, a Worker's brief, or the hand a task runs on
 is argued from — so it reports facts with a code and never a verdict.
 
 ## MCP + Codemode (Worker tools)
+
+**Not currently offered to a Worker.** The Worker process that connected to these is
+gone (ADR 0008), and the daemon does not yet own the connections, so a Worker has no
+`mcp__*` tools and no `codemode`; `connected-services` is not in its skill catalogue.
+Everything below describes the design that returns when the daemon owns them. The
+`mcp.config.json` watcher and the catalog cache still run.
 
 **MCP config** — `mcp.config.json` at the project root (configurable via
 `MIR_MCP_CONFIG_PATH`). Defines MCP servers Workers connect to, using the

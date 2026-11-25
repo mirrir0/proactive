@@ -14,7 +14,6 @@ import type { RouterStatus, SuperAgentConfig, Task, TaskStatus, Trigger, WorkerI
 import type { Channel, ChannelEvent, ReplyContext, ReplyRecorder } from "./channels/types.ts";
 import { ContextManager, createRecallTool } from "./context.ts";
 import { ThreadManager } from "./thread.ts";
-import type { WorkerSpawner } from "./process-manager.ts";
 import type { HandStatus } from "./hands/protocol.ts";
 import type { McpCatalogEntry } from "./mcp-catalog.ts";
 import type { McpConfig } from "./mcp.ts";
@@ -22,6 +21,10 @@ import type { MirStore } from "./store.ts";
 import { metrics, log } from "./telemetry.ts";
 import { redactSecrets } from "./security.ts";
 import type { RunSeam } from "./run.ts";
+import { taskMessage } from "./task-message.ts";
+import { WORKER_INVARIANTS, WORKER_PROMPT, type WorkerTaskResult } from "./worker-task.ts";
+import type { WorkerControls } from "./worker-tools.ts";
+import type { ModelRef, TaskId, TaskOutcome } from "@earendil-works/pi-durable";
 import { skillCatalogue, useSkillTool } from "./skills.ts";
 import { JOURNAL_MAX_CHARS, type Journal } from "./journal.ts";
 import { cardUriFor } from "./mcp-app/card.ts";
@@ -41,22 +44,17 @@ export interface RouterDependencies {
 	context: ContextManager;
 	threads: ThreadManager;
 	channels: Channel[];
-	processManager: WorkerSpawner;
+
 	store: MirStore;
 	onTurnComplete: () => void;
 	getMcpCatalog?: () => McpCatalogEntry[];
-	/** Control-channel handle (abort / liveness). */
-	control?: RouterControl;
-	/** Deliver a follow-up event to a worker (fast-path pass-through). */
-	sendEventToWorker?: (workerId: string, event: ChannelEvent) => boolean;
-	/** One agent's words to another, at its next turn boundary. */
-	sendToWorker?: (workerId: string, from: string, text: string) => boolean;
+
 	/** Where a hand keeps its files, when the client told us and the hand did not. */
 	handRoots?: (endpointId: string) => string | undefined;
-	/** Called when a persisted worker is found dead at boot, so pm2 can clean it up. */
-	onOrphanedWorker?: (workerId: string, taskId: string) => void;
 	/** The run layer, made with the tools this Router owns, so it closes over them. */
 	runs: RunFactory;
+	/** What a Worker runs as: the Router's model, or the fast one. The daemon knows the provider. */
+	modelRef: (fast: boolean) => ModelRef;
 	/** Hands: where execution happens, and the socket a Worker uses to reach it. */
 	hands?: { socketPath: string; listHands: () => HandStatus[] };
 	/** Served as a config, never as a proxy over the socket (ADR 0006). */
@@ -70,7 +68,11 @@ export interface RouterDependencies {
 }
 
 /** Builds the run layer with the tools this Router owns and the prompt it runs under. */
-export type RunFactory = (tools: ToolDefinition[], instructions: string) => Promise<RunSeam>;
+export type RunFactory = (
+	tools: ToolDefinition[],
+	instructions: string,
+	controls: WorkerControls,
+) => Promise<RunSeam>;
 
 export interface TaskInput {
 	title: string;
@@ -354,16 +356,13 @@ export class RouterLayer {
 	private readonly deps: RouterDependencies;
 	private readonly config: SuperAgentConfig;
 	private readonly tasks = new Map<string, Task>();
-	private readonly workers = new Map<string, WorkerRecord>();
+	/** Each running Worker's anchor task: the durable thing that owns its conversation (ADR 0008). */
+	private readonly anchors = new Map<string, TaskId<WorkerTaskResult>>();
+	/** The threads a Worker's words belong in, which its conversation cannot know. */
+	private readonly workerThreads = new Map<string, string[]>();
 	private readonly dispatchQueue: Array<{ taskId: string; input: TaskInput }> = [];
-	/** Parents blocked on a check: task id → the answer they are waiting for. */
-	private readonly children = new Map<string, (answer: { ok: boolean; text: string }) => void>();
-	/** A spawned process is not a running worker, so each spawn gets a deadline. */
-	private readonly helloTimers = new Map<string, NodeJS.Timeout>();
-	/** Per-worker output waiting to be written into its thread. */
-	private readonly deltaBuffers = new Map<string, { text: string; timer: NodeJS.Timeout }>();
-	/** What a worker has already said in its threads, so its conclusion is not repeated. */
-	private readonly streamedByWorker = new Map<string, string>();
+	/** The Worker's system prompt, built once: nothing in it varies per task. */
+	private workerPrompt: string | null = null;
 	/** Each conversation's journal, as last read or written: the turn reads it synchronously. */
 	private readonly journalCache = new Map<string, string>();
 	private readonly inbox: InboxItem[] = [];
@@ -371,7 +370,6 @@ export class RouterLayer {
 	/** A reply is the end of a turn; the model does not know that, so the loop is ended here. */
 	private drainTimer: NodeJS.Timeout | null = null;
 	private draining = false;
-	private pendingSpawns = 0;
 	private disposed = false;
 	private lastTurnAt = 0;
 	private turnInFlightSince = 0;
@@ -494,7 +492,7 @@ export class RouterLayer {
 			.join("\n\n");
 		// Opened by the first turn, not here: a brain started and never spoken to holds no model
 		// context and no storage handle at all.
-		router.runsFactory = () => deps.runs(customTools, systemPrompt);
+		router.runsFactory = () => deps.runs(customTools, systemPrompt, router.workerControls);
 		router.restore();
 		return router;
 	}
@@ -1278,6 +1276,12 @@ export class RouterLayer {
 		}
 	}
 
+	/** The run layer, opened by the first thing that needs it. */
+	private async runsNow(): Promise<RunSeam> {
+		this.runs ??= await this.runsFactory();
+		return this.runs;
+	}
+
 	private async runTurn(batch: InboxItem[]): Promise<void> {
 		if (batch.length === 0) return;
 		const origin = this.originOf(batch);
@@ -1653,7 +1657,7 @@ export class RouterLayer {
 	}
 
 	private stateBlock(): string {
-		const live = [...this.workers.values()].filter((w) => w.status === "busy" || w.status === "blocked");
+		const live = this.listWorkers().filter((w) => w.status === "busy" || w.status === "blocked");
 		const recentTasks = this.listTasks().slice(-5);
 		const parts: string[] = ["=== State ==="];
 		const hands = this.deps.hands?.listHands() ?? [];
@@ -1671,13 +1675,13 @@ export class RouterLayer {
 			);
 		}
 		parts.push(
-			`workers: ${live.length} active of ${this.workers.size} tracked (capacity ${this.config.maxConcurrentWorkers}), queued tasks: ${this.dispatchQueue.length}`,
+			`workers: ${live.length} active of ${this.anchors.size} tracked (capacity ${this.config.maxConcurrentWorkers}), queued tasks: ${this.dispatchQueue.length}`,
 		);
 		if (live.length) {
 			parts.push(
 				"active: " +
 					live
-						.map((w) => `${w.workerId}→${w.taskId} (${w.progress ?? w.status})`)
+						.map((w) => `${w.id}→${w.taskId} (${w.status})`)
 						.join(", "),
 			);
 		}
@@ -1719,8 +1723,7 @@ export class RouterLayer {
 		}
 		const now = Date.now();
 		const id = input.id ?? `task-${crypto.randomUUID()}`;
-		const atCapacity =
-			this.workers.size + this.pendingSpawns >= this.config.maxConcurrentWorkers;
+		const atCapacity = this.atCapacity();
 		const full: Task = {
 			id,
 			title: input.title,
@@ -1750,7 +1753,7 @@ export class RouterLayer {
 				this.dispatchQueue.push({ taskId: id, input });
 				return full;
 			}
-			await this.spawnWorker(full);
+			await this.startWorker(full);
 			return full;
 		}
 
@@ -1789,7 +1792,7 @@ export class RouterLayer {
 			return full;
 		}
 
-		await this.spawnWorker(full);
+		await this.startWorker(full);
 		return full;
 	}
 
@@ -1803,39 +1806,39 @@ export class RouterLayer {
 		if ((parent.depth ?? 0) >= 1) {
 			return { ok: false, text: "a check cannot dispatch a check: one level is the depth" };
 		}
-		if (this.children.size >= this.config.maxNestedWorkers) {
+		let runningChecks = 0;
+		for (const task of this.tasks.values()) {
+			if (task.parentTaskId !== undefined && (task.status === "running" || task.status === "queued")) runningChecks += 1;
+		}
+		if (runningChecks >= this.config.maxNestedWorkers) {
 			return { ok: false, text: `too many checks running (${this.config.maxNestedWorkers}); wait for one to finish` };
 		}
 		const id = `task-${crypto.randomUUID()}`;
-		const answer = new Promise<{ ok: boolean; text: string }>((resolve) => {
-			this.children.set(id, resolve);
+		const task = await this.dispatchTask({
+			id,
+			title: input.title,
+			description: input.description,
+			...(input.instructions === undefined ? {} : { instructions: input.instructions }),
+			// Same hand as the parent: a check inside a space must read that space.
+			...(parent.endpointId === undefined ? {} : { endpointId: parent.endpointId }),
+			parentTaskId,
 		});
-		try {
-			await this.dispatchTask({
-				id,
-				title: input.title,
-				description: input.description,
-				...(input.instructions === undefined ? {} : { instructions: input.instructions }),
-				// Same hand as the parent: a check inside a space must read that space.
-				...(parent.endpointId === undefined ? {} : { endpointId: parent.endpointId }),
-				parentTaskId,
-			});
-		} catch (err) {
-			this.children.delete(id);
-			return { ok: false, text: `could not start the check: ${(err as Error).message}` };
+		const anchorId = this.anchors.get(task.id);
+		if (anchorId === undefined) {
+			return { ok: false, text: "the check could not start" };
 		}
-		return answer;
-	}
-
-	/** The task a worker is running, when it is still known. */
-	taskForWorker(workerId: string): Task | undefined {
-		const rec = this.workers.get(workerId);
-		return rec === undefined ? undefined : this.tasks.get(rec.taskId);
+		// The check's conclusion is this call's result, so it waits where it stands.
+		const runs = await this.runsNow();
+		const outcome = await runs.waitWorker(anchorId);
+		const result = outcome.status === "completed" ? outcome.result : undefined;
+		if (result === undefined) return { ok: false, text: "the check was stopped" };
+		const text = await runs.answerOf(result.conversationId);
+		return { ok: result.status === "done", text };
 	}
 
 	/** Only the daemon knows the whole tree, so a message naming an unrelated task is refused. */
-	routeMessage(fromWorkerId: string, to: string, text: string): { ok: boolean; error?: string } {
-		const from = this.taskForWorker(fromWorkerId);
+	async routeMessage(fromTaskId: string, to: string, text: string): Promise<{ ok: boolean; error?: string }> {
+		const from = this.tasks.get(fromTaskId);
 		if (from === undefined) return { ok: false, error: "this worker has no task" };
 		let target: Task | undefined;
 		if (to === "parent") {
@@ -1848,16 +1851,17 @@ export class RouterLayer {
 			const related = target !== undefined && (target.parentTaskId === from.id || from.parentTaskId === target.id);
 			if (target === undefined || !related) return { ok: false, error: `no related task ${to}` };
 		}
-		if (target.workerId === undefined) return { ok: false, error: `${to} has no worker yet` };
-		const delivered = this.deps.sendToWorker?.(target.workerId, from.title, text) ?? false;
+		const targetAnchor = this.anchors.get(target.id);
+		if (targetAnchor === undefined) return { ok: false, error: `${to} has no worker yet` };
+		const delivered = await (await this.runsNow()).steerWorker(targetAnchor, `${from.title}: ${text}`);
 		if (!delivered) return { ok: false, error: `${to} is not connected` };
 		metrics.counter("mir_agent_messages_total");
 		return { ok: true };
 	}
 
 	/** Stop a check this Worker dispatched, and nothing else. */
-	async stopChild(workerId: string, taskId: string): Promise<{ ok: boolean; error?: string }> {
-		const from = this.taskForWorker(workerId);
+	async stopChild(fromTaskId: string, taskId: string): Promise<{ ok: boolean; error?: string }> {
+		const from = this.tasks.get(fromTaskId);
 		const target = this.tasks.get(taskId);
 		if (from === undefined || target === undefined) return { ok: false, error: "no such task" };
 		if (target.parentTaskId !== from.id) return { ok: false, error: "that task is not yours to stop" };
@@ -1869,307 +1873,149 @@ export class RouterLayer {
 		}
 	}
 
-	/** Resolve a waiting parent. Idempotent: a task can only be settled once. */
-	private settleChild(taskId: string, answer: { ok: boolean; text: string }): void {
-		const resolve = this.children.get(taskId);
-		if (resolve === undefined) return;
-		this.children.delete(taskId);
-		resolve(answer);
-	}
-
-	/** Spawn a Worker process for an already-registered task. */
-	private async spawnWorker(task: Task): Promise<void> {
-		const now = Date.now();
-		const workerId = `worker-${crypto.randomUUID().slice(0, 12)}`;
-		task.workerId = workerId;
-		task.status = "running";
-		task.updatedAt = now;
-		this.pendingSpawns++;
-// The Worker's narration is how the work was done; the chat gets the card and the answer.
+	/** Start a Worker: a background anchor owns its conversation, and its answer arrives later (ADR 0008). */
+	private async startWorker(task: Task): Promise<void> {
 		const workThread = this.workThreadFor(task);
-		this.workers.set(workerId, {
-			workerId,
-			taskId: task.id,
-			status: "busy",
-			threadIds: workThread === undefined ? [] : [workThread],
-			channelId: task.channelId,
-			replyTo: task.replyTo,
-			lastHeartbeat: now,
-			progress: "spawning",
-		});
-		this.persistWorker(workerId);
+		const threadIds = workThread === undefined ? [] : [workThread];
+		this.workerThreads.set(task.id, threadIds);
+		task.status = "running";
+		task.updatedAt = Date.now();
 		this.deps.store.upsertTask(task);
-		if (task.threadId) this.deps.threads.subscribe(workerId, task.threadId);
+		if (task.threadId) this.deps.threads.subscribe(task.id, task.threadId);
 
-		const workerModelId = task.fast ? this.config.fastModelId : this.config.modelId;
-		try {
-			await this.deps.processManager.spawnWorker({
-				workerId,
-				taskId: task.id,
-				title: task.title,
-				description: task.description,
-				...(task.instructions === undefined ? {} : { instructions: task.instructions }),
-				threadId: task.threadId,
-				channelId: task.channelId,
-				replyTo: task.replyTo,
-				modelId: workerModelId,
-				providerRouting: this.config.providerRouting,
-				thinkingLevel: this.config.thinkingLevel,
-				socketPath: this.config.socketPath,
-				idleExitMs: this.config.workerIdleExitMs,
-				heartbeatMs: this.config.workerHeartbeatMs,
-				maxTokens: this.config.maxTokens,
-				sessionDir: this.config.workerSessionDir,
-				mcpConfigPath: this.config.mcpConfigPath,
-				...(this.deps.mcpServers === undefined ? {} : { mcpConfig: this.deps.mcpServers.current() }),
-				endpointId: task.endpointId,
-				...(task.parentTaskId === undefined ? {} : { parentTaskId: task.parentTaskId }),
-				depth: task.depth ?? 0,
-				...(this.handRootFor(task.endpointId) === undefined
-					? {}
-					: {
-							handRoot: this.handRootFor(task.endpointId),
-							...(this.handNameFor(task.endpointId) === undefined
-								? {}
-								: { handName: this.handNameFor(task.endpointId) }),
-						}),
-				handsSocketPath: this.deps.hands?.socketPath,
-				capabilities: this.config.workerCapabilities,
-				toolPolicy: this.config.workerToolPolicy,
-			});
-			metrics.counter("mir_worker_spawns_total", 1, { fast: String(Boolean(task.fast)) });
-			log.info("worker spawned", { task: task.id, worker: workerId, model: workerModelId, hand: task.endpointId ?? "auto" });
-			// Started is not connected. The deadline is what tells the two apart.
-			const timer = setTimeout(() => {
-				this.helloTimers.delete(workerId);
-				// The child's own words, when the process manager kept them: "never
-				// started" is the symptom, "Cannot find module …" is the cause.
-				const died = this.deps.processManager.lastWorkerError?.(task.id);
-				const reason =
-					`the worker never started (no hello within ${Math.round(this.config.workerHelloTimeoutMs / 1000)}s)` +
-					(died === undefined ? "" : `: ${died}`);
-				log.warn("worker never said hello", { worker: workerId, task: task.id, reason });
-				this.failWorker(workerId, reason);
-			}, this.config.workerHelloTimeoutMs);
-			timer.unref?.();
-			this.helloTimers.set(workerId, timer);
-		} catch (err) {
-			this.failWorker(workerId, `failed to spawn worker: ${(err as Error).message}`);
-		} finally {
-			this.pendingSpawns--;
-			this.drainDispatchQueue();
-		}
-	}
-
-	private drainDispatchQueue(): void {
-		while (
-			this.dispatchQueue.length > 0 &&
-			this.workers.size + this.pendingSpawns < this.config.maxConcurrentWorkers
-		) {
-			const next = this.dispatchQueue.shift()!;
-			const task = this.tasks.get(next.taskId);
-			// The task may have been cancelled while it waited.
-			if (!task || task.status !== "queued") continue;
-			void this.spawnWorker(task).catch((err) => {
-				log.error("queued task spawn failed", { task: task.id, error: (err as Error).message });
-			});
-		}
-	}
-
-	private persistWorker(workerId: string): void {
-		const rec = this.workers.get(workerId);
-		if (!rec) return;
-		this.deps.store.upsertWorker({
-			id: rec.workerId,
-			taskId: rec.taskId,
-			status: rec.status,
-			threadIds: rec.threadIds,
-			channelId: rec.channelId,
-			replyTo: rec.replyTo,
-			lastHeartbeat: rec.lastHeartbeat,
-			progress: rec.progress,
+		const hand = task.endpointId === undefined ? undefined : this.handFor(task.endpointId);
+		const root = hand?.policy.roots[0];
+		// One renderer for every task: the person's line, the brief, what it may touch.
+		const brief = taskMessage({
+			taskId: task.id,
+			title: task.title,
+			description: task.description,
+			...(task.instructions === undefined ? {} : { instructions: task.instructions }),
+			capabilities: this.config.workerCapabilities,
+			...(task.endpointId === undefined ? {} : { endpointId: task.endpointId }),
+			...(root === undefined ? {} : { handRoot: root }),
+			...(hand?.name === undefined || hand.name === "" ? {} : { handName: hand.name }),
+			hasHands: this.deps.hands !== undefined,
 		});
-	}
 
-	/** A Worker connected to the control channel. */
-	handleWorkerHello(workerId: string): void {
-		const timer = this.helloTimers.get(workerId);
-		if (timer !== undefined) {
-			clearTimeout(timer);
-			this.helloTimers.delete(workerId);
-		}
-		const rec = this.workers.get(workerId);
-		if (!rec) {
-			log.warn("hello from unknown worker", { worker: workerId });
-			return;
-		}
-		rec.status = "busy";
-		rec.lastHeartbeat = Date.now();
-		rec.progress = "connected";
-		this.persistWorker(workerId);
-	}
-
-	/** A Worker sent a status update or heartbeat. */
-	handleWorkerStatus(workerId: string, status: string, progress?: string): void {
-		const rec = this.workers.get(workerId);
-		if (!rec) return;
-		rec.status = status as WorkerInfo["status"];
-		rec.lastHeartbeat = Date.now();
-		if (progress !== undefined) rec.progress = progress;
-		this.persistWorker(workerId);
-	}
-
-	/** A call and its result are two entries, so a reader can tell "still running" from "lost". */
-	handleWorkerToolCall(workerId: string, toolCallId: string, toolName: string, args?: unknown): void {
-		const rec = this.workers.get(workerId);
-		for (const threadId of rec?.threadIds ?? []) {
-			this.record(threadId, {
-				kind: "tool_call",
-				toolCallId,
-				toolName,
-				...(args === undefined ? {} : { args }),
-				workerId,
+		let anchorId: TaskId<WorkerTaskResult>;
+		const runs = await this.runsNow();
+		try {
+			anchorId = await runs.dispatchWorker(task.threadId ?? SESSION_COLD, {
+				taskId: task.id,
+				brief,
+				agent: {
+					model: this.modelRefFor(task),
+					tools: this.workerToolNames(task, hand),
+					instructions: await this.workerInstructions(),
+					...(root === undefined ? {} : { cwd: root }),
+				},
+				...(hand === undefined || root === undefined
+					? {}
+					: { hand: { endpointId: hand.endpointId, root } }),
+				// The Router's own dispatch is depth 0; a check is 1, and a check may not dispatch.
+				depth: task.parentTaskId === undefined ? 0 : 1,
+				requestId: `worker:${task.id}`,
 			});
-		}
-	}
-
-	handleWorkerToolResult(workerId: string, toolCallId: string, isError: boolean, result?: unknown): void {
-		const rec = this.workers.get(workerId);
-// Which machine answered, so a thread does not show "Machines: none" for work that ran.
-		const hand = handOfResult(result);
-		for (const threadId of rec?.threadIds ?? []) {
-			if (hand !== undefined) {
-				this.record(threadId, {
-					kind: "hand",
-					endpointId: hand.endpointId,
-					op: hand.op,
-					ok: !isError,
-					workerId,
-				});
-			}
-			this.record(threadId, {
-				kind: "tool_result",
-				toolCallId,
-				isError,
-				...(result === undefined ? {} : { result }),
-				workerId,
-			});
-		}
-	}
-
-	/** A Worker reported a conclusion. Queue it for the Router to relay. */
-	/** Buffered per worker and flushed on a timer, so the log says what was said, not how it was typed. */
-	handleWorkerDelta(workerId: string, text: string): void {
-		if (this.deps.threadLog === undefined) return;
-		const rec = this.workers.get(workerId);
-		if (rec === undefined || rec.threadIds.length === 0) return;
-		const existing = this.deltaBuffers.get(workerId);
-		if (existing !== undefined) {
-			existing.text += text;
+		} catch (err) {
+			this.settleWorkerFailure(task.id, `could not start the worker: ${(err as Error).message}`);
 			return;
 		}
-		const timer = setTimeout(() => this.flushWorkerDelta(workerId), DELTA_FLUSH_MS);
-		timer.unref?.();
-		this.deltaBuffers.set(workerId, { text, timer });
+		task.workerId = String(anchorId);
+		this.anchors.set(task.id, anchorId);
+		this.deps.store.upsertTask(task);
+		metrics.counter("mir_worker_spawns_total", 1, { fast: String(Boolean(task.fast)) });
+		log.info("worker started", {
+			task: task.id,
+			anchor: String(anchorId),
+			model: task.fast ? this.config.fastModelId : this.config.modelId,
+			hand: task.endpointId ?? "none",
+		});
+		void runs
+			.waitWorker(anchorId)
+			.then((outcome) => this.settleWorker(task.id, outcome))
+			.catch((err) => this.settleWorkerFailure(task.id, (err as Error).message));
 	}
 
-	/** Take a worker's buffered output, and stop its timer. */
-	private takeWorkerDelta(workerId: string): string {
-		const buffered = this.deltaBuffers.get(workerId);
-		if (buffered === undefined) return "";
-		this.deltaBuffers.delete(workerId);
-		clearTimeout(buffered.timer);
-		return buffered.text;
-	}
-
-	/** Write a worker's buffered output into its threads, if there is any. */
-	private flushWorkerDelta(workerId: string): void {
-		const buffered = this.deltaBuffers.get(workerId);
-		if (buffered === undefined) return;
-		this.deltaBuffers.delete(workerId);
-		clearTimeout(buffered.timer);
-		if (buffered.text.trim() === "") return;
-		const rec = this.workers.get(workerId);
-		if (rec === undefined) return;
-		for (const threadId of rec.threadIds) {
-			this.record(threadId, { kind: "text", role: "assistant", text: buffered.text, workerId });
-		}
-// Only what was written counts: an unflushed buffer is not an answer.
-		const streamed = this.streamedByWorker.get(workerId) ?? "";
-		this.streamedByWorker.set(workerId, streamed + buffered.text);
-	}
-
-	async handleWorkerConclusion(workerId: string, text: string): Promise<void> {
-// A buffer the conclusion already contains is the same words twice, so it is dropped.
-		const pending = this.takeWorkerDelta(workerId);
-		if (pending !== "" && !text.includes(pending.trim())) {
-			const rec = this.workers.get(workerId);
-			for (const threadId of rec?.threadIds ?? []) {
-				this.record(threadId, { kind: "text", role: "assistant", text: pending, workerId });
-			}
-		}
-		const rec = this.workers.get(workerId);
-		if (!rec) {
-			log.warn("conclusion from unknown worker", { worker: workerId });
+	/** A Worker ended. Its words are the assistant entry it finished with, not a stream of deltas. */
+	private async settleWorker(taskId: string, outcome: TaskOutcome<WorkerTaskResult>): Promise<void> {
+		const task = this.tasks.get(taskId);
+		if (task === undefined) return;
+		this.anchors.delete(taskId);
+		// A stop already decided this task's status, and the anchor ending is its consequence.
+		if (task.status === "cancelled") {
+			this.workerThreads.delete(taskId);
+			if (task.threadId) this.deps.threads.removeWorker(taskId);
+			this.drainDispatchQueue();
 			return;
 		}
-// A Worker that streamed its answer has said it; what is always recorded is that it finished.
-		const streamed = this.streamedByWorker.get(workerId) ?? "";
-		const alreadySaid = streamed.replace(/\s+/g, " ").includes(text.replace(/\s+/g, " ").trim());
-		this.streamedByWorker.delete(workerId);
-		rec.status = "done";
-		rec.lastHeartbeat = Date.now();
-		rec.progress = "conclusion reported";
-		this.persistWorker(workerId);
+		const result = outcome.status === "completed" ? outcome.result : undefined;
+		if (result === undefined) {
+			this.settleWorkerFailure(taskId, outcome.status === "aborted" ? "the worker was stopped" : "the worker ended without a result");
+			return;
+		}
+		const said = await this.runs?.answerOf(result.conversationId).catch(() => "") ?? "";
+		const failed = result.status !== "done";
+		const words = said.trim() === "" ? (result.reason ?? "the worker ended without saying anything") : said;
+		const threadIds = this.workerThreads.get(taskId) ?? [];
+		this.workerThreads.delete(taskId);
 
-		const task = this.tasks.get(rec.taskId);
 // A check's conclusion is its parent's tool result, not a message to a person.
-		if (task?.parentTaskId !== undefined) {
-			task.status = "done";
-			task.result = text;
+		if (task.parentTaskId !== undefined) {
+			task.status = failed ? "failed" : "done";
+			task.result = failed ? undefined : words;
+			if (failed) task.error = words;
 			task.updatedAt = Date.now();
 			this.deps.store.upsertTask(task);
-			metrics.counter("mir_tasks_completed_total", 1, { status: "done", nested: "true" });
-			this.settleChild(task.id, { ok: true, text: redactSecrets(text) });
+			metrics.counter("mir_tasks_completed_total", 1, { status: task.status, nested: "true" });
+			if (task.threadId) this.deps.threads.removeWorker(taskId);
+			this.drainDispatchQueue();
 			return;
 		}
+		if (task.threadId) this.deps.threads.removeWorker(taskId);
+
 // In a chat it is the answer and is delivered there; elsewhere it is a "done" marker.
-		const reportThread = task?.threadId;
+		const reportThread = task.threadId;
 		const reportIsChat =
 			reportThread !== undefined && reportThread !== "" && this.deps.threadLog?.chatOf(reportThread) !== undefined;
 
 // The work thread's own record: what it said, then that it ended.
-		for (const threadId of rec.threadIds) {
+		for (const threadId of threadIds) {
 			if (reportIsChat && threadId === reportThread) continue;
-			if (!alreadySaid) this.record(threadId, { kind: "text", role: "assistant", text, workerId });
-			this.record(threadId, { kind: "status", status: "done", note: `worker ${workerId} finished` });
-		}
-
-		if (task) {
-			task.status = "done";
-			task.result = text;
-			task.updatedAt = Date.now();
-			this.deps.store.upsertTask(task);
-			metrics.counter("mir_tasks_completed_total", 1, { status: "done", fast: String(Boolean(task.fast)) });
-			this.closeScratchpadForTask(task.id, "done");
-			// The card, now that the task has its answer: a reload renders this one
-			// and asks the app server for the state, so it is never stale.
-			this.recordCard(task.threadId, task.id);
-			metrics.observe("mir_task_duration_ms", Date.now() - task.createdAt, { fast: String(Boolean(task.fast)) });
-			this.deps.context.spill({
-				id: `task:${task.id}`,
-				type: "task",
-				summary: `${task.title} [done] — ${text.replace(/\s+/g, " ")}`,
-				ref: `mir://task/${task.id}`,
-				inlineIds: [`worker:${workerId}`],
+			this.record(threadId, { kind: "text", role: "assistant", text: words, workerId: task.workerId });
+			this.record(threadId, {
+				kind: "status",
+				status: failed ? "failed" : "done",
+				note: `worker ${task.workerId ?? taskId} ${failed ? "failed" : "finished"}`,
 			});
 		}
+
+		task.status = failed ? "failed" : "done";
+		task.result = failed ? undefined : words;
+		if (failed) task.error = words;
+		else delete task.error;
+		task.updatedAt = Date.now();
+		this.deps.store.upsertTask(task);
+		metrics.counter("mir_tasks_completed_total", 1, { status: task.status, fast: String(Boolean(task.fast)) });
+		this.closeScratchpadForTask(task.id, failed ? "dropped" : "done");
+		// The card, now that the task has its answer: a reload renders this one
+		// and asks the app server for the state, so it is never stale.
+		this.recordCard(task.threadId, task.id);
+		metrics.observe("mir_task_duration_ms", Date.now() - task.createdAt, { fast: String(Boolean(task.fast)) });
+		this.deps.context.spill({
+			id: `task:${task.id}`,
+			type: "task",
+			summary: `${task.title} [${failed ? "failed" : "done"}] — ${words.replace(/\s+/g, " ")}`,
+			ref: `mir://task/${task.id}`,
+			inlineIds: [`worker:${task.workerId ?? taskId}`],
+		});
+		this.drainDispatchQueue();
 
 // Now, not on a later turn: a model asked to relay an answer says it twice.
 		if (reportIsChat && reportThread !== undefined) {
 // Once: the product's channel writes into the thread, every other channel is logged here.
-			await this.say(reportThread, task?.channelId, redactSecrets(text), {
-				...(task?.replyTo === undefined ? {} : { eventId: task.replyTo }),
+			await this.say(reportThread, task.channelId, redactSecrets(words), {
+				...(task.replyTo === undefined ? {} : { eventId: task.replyTo }),
 			});
 // The turn the dispatch opened is over, or the chat keeps its loader up.
 			this.record(reportThread, { kind: "status", status: "idle", note: "the worker finished" });
@@ -2179,27 +2025,68 @@ export class RouterLayer {
 
 		this.push({
 			kind: "conclusion",
-			workerId,
-			taskId: rec.taskId,
-			text,
-			channelId: rec.channelId,
-			replyTo: rec.replyTo,
-			threadId: rec.threadIds[0],
+			workerId: task.workerId ?? taskId,
+			taskId,
+			text: words,
+			channelId: task.channelId,
+			replyTo: task.replyTo,
+			threadId: reportThread,
+			...(failed ? { failed: true } : {}),
 		});
 	}
 
-	/** A Worker handed an event back: it is not theirs. Re-route it. */
-	handleWorkerRelease(workerId: string, eventId: string, reason?: string): void {
-		const rec = this.workers.get(workerId);
-		const stored = this.deps.store.getEvent(eventId);
-		if (rec && stored) {
-			this.deps.threads.unsubscribe(workerId, stored.threadId);
-			rec.threadIds = rec.threadIds.filter((t) => t !== stored.threadId);
-			this.persistWorker(workerId);
+	/** A Worker that never got to speak: no anchor, or an anchor that could not run. */
+	private settleWorkerFailure(taskId: string, reason: string): void {
+		const task = this.tasks.get(taskId);
+		if (task === undefined) return;
+		this.anchors.delete(taskId);
+		if (task.status === "cancelled") {
+			this.workerThreads.delete(taskId);
+			if (task.threadId) this.deps.threads.removeWorker(taskId);
+			this.drainDispatchQueue();
+			return;
 		}
-		log.info("worker released event", { worker: workerId, event: eventId, reason });
+		const threadIds = this.workerThreads.get(taskId) ?? [];
+		this.workerThreads.delete(taskId);
+		task.status = "failed";
+		task.error = reason;
+		task.updatedAt = Date.now();
+		this.deps.store.upsertTask(task);
+		if (task.threadId) this.deps.threads.removeWorker(taskId);
+		metrics.counter("mir_tasks_completed_total", 1, { status: "failed", fast: String(Boolean(task.fast)) });
+		this.closeScratchpadForTask(task.id, "dropped");
+		this.recordCard(task.threadId, task.id);
+		for (const threadId of threadIds) {
+			this.record(threadId, { kind: "status", status: "failed", note: reason });
+		}
+		this.drainDispatchQueue();
+		this.push({ kind: "worker-exit", workerId: task.workerId ?? taskId, taskId, reason });
+	}
+
+	/**
+	 * The fast path: an event on a subscribed thread goes straight to the Worker that owns it,
+	 * without a Router turn. The event id travels with it, so the Worker can hand it back.
+	 */
+	async deliverEventToWorker(taskId: string, event: ChannelEvent): Promise<boolean> {
+		const anchorId = this.anchors.get(taskId);
+		if (anchorId === undefined) return false;
+		const runs = await this.runsNow();
+		if (!(await runs.steerWorker(anchorId, event.text))) return false;
+		await runs.markEventFor(anchorId, event.id, event.threadId ?? "").catch(() => {});
+		return true;
+	}
+
+	/** A Worker handed an event back: it is not theirs. Re-route it. */
+	private releaseForTask(taskId: string, eventId: string, reason: string): boolean {
+		const stored = this.deps.store.getEvent(eventId);
+		if (stored === undefined) return false;
+		if (taskId !== "") {
+			this.deps.threads.removeWorker(taskId);
+			const threads = this.workerThreads.get(taskId);
+			if (threads !== undefined) this.workerThreads.set(taskId, threads.filter((t) => t !== stored.threadId));
+		}
+		log.info("worker released event", { task: taskId, event: eventId, reason });
 		metrics.counter("mir_worker_releases_total");
-		if (!stored) return;
 		this.push({
 			kind: "trigger",
 			trigger: {
@@ -2211,78 +2098,72 @@ export class RouterLayer {
 				receivedAt: stored.receivedAt,
 				threadId: stored.threadId,
 				replyTo: stored.replyTo,
-				metadata: { ...(stored.from ? { from: stored.from } : {}), released_by: workerId, release_reason: reason ?? "" },
+				metadata: { ...(stored.from ? { from: stored.from } : {}), released_by: taskId, release_reason: reason },
 			},
 			attempts: stored.attempts,
 		});
+		return true;
 	}
 
 	/** A Worker asked to stop receiving a Thread. */
-	handleWorkerUnsubscribe(workerId: string, threadId: string, reason?: string): void {
-		this.deps.threads.unsubscribe(workerId, threadId);
-		const rec = this.workers.get(workerId);
-		if (rec) {
-			rec.threadIds = rec.threadIds.filter((t) => t !== threadId);
-			this.persistWorker(workerId);
-		}
-		log.info("worker unsubscribed from thread", { worker: workerId, thread: threadId, reason });
+	private unsubscribeForTask(taskId: string, threadId: string, reason?: string): void {
+		if (taskId !== "") this.deps.threads.removeWorker(taskId);
+		this.deps.threads.unsubscribe(taskId, threadId);
+		const threads = this.workerThreads.get(taskId);
+		if (threads !== undefined) this.workerThreads.set(taskId, threads.filter((t) => t !== threadId));
+		log.info("worker unsubscribed from thread", { task: taskId, thread: threadId, reason });
 	}
 
-	/** A Worker's control connection dropped (process exited/crashed). */
-	handleWorkerDisconnect(workerId: string): void {
-		const rec = this.workers.get(workerId);
-		if (!rec) return;
-		const task = this.tasks.get(rec.taskId);
-		const wasRunning = task && (task.status === "running" || task.status === "blocked");
-		if (wasRunning) {
-			this.failWorker(workerId, "worker process exited before reporting a conclusion");
-			this.push({
-				kind: "worker-exit",
-				workerId,
-				taskId: rec.taskId,
-				reason: "process exited without a conclusion",
+	/** What a Worker's control tools may ask of the Router. There is no protocol: one process. */
+	readonly workerControls: WorkerControls = {
+		release: (taskId, eventId, reason) => this.releaseForTask(taskId, eventId, reason),
+		unsubscribe: (taskId, threadId, reason) => this.unsubscribeForTask(taskId, threadId, reason),
+		message: (fromTaskId, to, text) => this.routeMessage(fromTaskId, to, text),
+		stopChild: (taskId, target) => this.stopChild(taskId, target),
+		dispatchChild: (parentTaskId, input) => this.dispatchChildTask(parentTaskId, input),
+	};
+
+	/** The tools a Worker is offered: the hand's, the task's, and the library's when a shell is granted. */
+	private workerToolNames(task: Task, hand: { capabilities: { shell: boolean } } | undefined): string[] {
+		const names: string[] = ["use_skill", "exec", "read", "write", "edit", "message", "release_event", "unsubscribe_thread"];
+		// A check gets neither: depth stops at one, as a tool list rather than a refusal.
+		if (task.parentTaskId === undefined) names.push("stop_task", "dispatch_task");
+		// The library's shell tool runs a string; a hand refuses those unless it granted a shell.
+		if (hand?.capabilities.shell === true) names.push("bash");
+		return names;
+	}
+
+	/** The Worker's system prompt, built once: skills are read by `use_skill`, so nothing varies per task. */
+	private async workerInstructions(): Promise<string> {
+		this.workerPrompt ??= [WORKER_PROMPT, await skillCatalogue("worker"), ...WORKER_INVARIANTS]
+			.filter((part) => part !== "")
+			.join("\n\n");
+		return this.workerPrompt;
+	}
+
+	private modelRefFor(task: Task): ModelRef {
+		return this.deps.modelRef(task.fast === true);
+	}
+
+	/** Is another Worker allowed to start? Concurrency is a real resource even without processes. */
+	private atCapacity(): boolean {
+		let running = 0;
+		for (const task of this.tasks.values()) if (task.status === "running") running += 1;
+		return running >= this.config.maxConcurrentWorkers;
+	}
+
+	private drainDispatchQueue(): void {
+		while (this.dispatchQueue.length > 0 && !this.atCapacity()) {
+			const next = this.dispatchQueue.shift()!;
+			const task = this.tasks.get(next.taskId);
+			// The task may have been cancelled while it waited.
+			if (!task || task.status !== "queued") continue;
+			void this.startWorker(task).catch((err) => {
+				log.error("queued task start failed", { task: task.id, error: (err as Error).message });
 			});
-		} else {
-			this.workers.delete(workerId);
-			this.deps.store.deleteWorker(workerId);
-			this.deps.threads.removeWorker(workerId);
 		}
-		void this.deps.processManager.killWorker(rec.taskId).catch(() => {});
-		this.drainDispatchQueue();
 	}
 
-	private failWorker(workerId: string, reason: string): void {
-		const timer = this.helloTimers.get(workerId);
-		if (timer !== undefined) {
-			clearTimeout(timer);
-			this.helloTimers.delete(workerId);
-		}
-		const rec = this.workers.get(workerId);
-		if (!rec) return;
-		const task = this.tasks.get(rec.taskId);
-		if (task) {
-			task.status = "failed";
-			task.error = reason;
-			task.updatedAt = Date.now();
-			this.deps.store.upsertTask(task);
-			metrics.counter("mir_tasks_completed_total", 1, { status: "failed", fast: String(Boolean(task.fast)) });
-			this.closeScratchpadForTask(task.id, "dropped");
-// Silence is not a state a person can see: the thread and the card say it failed.
-			this.record(task.threadId, { kind: "status", status: "failed", note: reason });
-			this.recordCard(task.threadId, task.id);
-			const channel = this.deps.channels.find((candidate) => candidate.id === task.channelId);
-			if (channel !== undefined && task.replyTo !== undefined) {
-				void channel
-					.respond(reason, { eventId: task.replyTo, ...(task.threadId === undefined ? {} : { threadId: task.threadId }) })
-					.catch(() => {});
-			}
-		}
-		this.workers.delete(workerId);
-		this.deps.store.deleteWorker(workerId);
-		this.deps.threads.removeWorker(workerId);
-	}
-
-	/** Stop a task: abort the worker, cancel the task, free the slot. */
 	async stopTask(taskId: string, reason?: string): Promise<Task> {
 		const task = this.tasks.get(taskId);
 		if (!task) throw new Error(`unknown task ${taskId}`);
@@ -2297,19 +2178,14 @@ export class RouterLayer {
 		// A queued task has no worker yet: just remove it from the queue.
 		const queueIdx = this.dispatchQueue.findIndex((i) => i.taskId === taskId);
 		if (queueIdx >= 0) this.dispatchQueue.splice(queueIdx, 1);
-		if (task.workerId) {
-			const workerId = task.workerId;
-			const timer = this.helloTimers.get(workerId);
-			if (timer !== undefined) {
-				clearTimeout(timer);
-				this.helloTimers.delete(workerId);
-			}
-			this.deps.control?.abort(workerId, reason);
-			this.workers.delete(workerId);
-			this.deps.store.deleteWorker(workerId);
-			this.deps.threads.removeWorker(workerId);
-			await this.deps.processManager.killWorker(taskId).catch(() => {});
+		const anchorId = this.anchors.get(taskId);
+		if (anchorId !== undefined) {
+			// Aborting the anchor aborts the Worker's conversation and everything it owns.
+			this.anchors.delete(taskId);
+			this.workerThreads.delete(taskId);
+			await this.runs?.stopWorker(anchorId).catch(() => {});
 		}
+		if (task.workerId !== undefined) this.deps.threads.removeWorker(taskId);
 		metrics.counter("mir_tasks_completed_total", 1, { status: "cancelled", fast: String(Boolean(task.fast)) });
 		this.drainDispatchQueue();
 		return task;
@@ -2347,50 +2223,32 @@ export class RouterLayer {
 		return stopped;
 	}
 
-	/** Reap a finished worker: remove it, free its slot, delete its pm2 app. */
-	async reapWorker(workerId: string): Promise<void> {
-		const rec = this.workers.get(workerId);
-		if (!rec) return;
-		this.workers.delete(workerId);
-		this.deps.store.deleteWorker(workerId);
-		this.deps.threads.removeWorker(workerId);
-		await this.deps.processManager.killWorker(rec.taskId).catch(() => {});
-		this.drainDispatchQueue();
-	}
-
 	// ----- Restore / recovery -----
 
-	/** A worker from a previous generation is dead, so its task fails with a reason rather than being forgotten. */
+	/**
+	 * Re-attach to the Workers a restart left running.
+	 *
+	 * The anchor is durable, so a Worker whose anchor is still live is still working and is simply
+	 * waited for again. One with no anchor has nothing to wait on, and says so rather than being
+	 * forgotten (ADR 0008).
+	 */
 	private restore(): void {
 		for (const task of this.deps.store.listTasks()) this.tasks.set(task.id, task);
-		const persisted = this.deps.store.listWorkers();
 		const orphaned: Task[] = [];
-		for (const rec of persisted) {
-			const connected = this.deps.control?.isConnected(rec.id) ?? false;
-			if (connected) {
-				this.workers.set(rec.id, {
-					workerId: rec.id,
-					taskId: rec.taskId,
-					status: rec.status,
-					threadIds: rec.threadIds,
-					channelId: rec.channelId,
-					replyTo: rec.replyTo,
-					lastHeartbeat: rec.lastHeartbeat,
-					progress: rec.progress,
-				});
+		const reattach: Array<{ task: Task; anchorId: TaskId<WorkerTaskResult> }> = [];
+		for (const task of this.listTasks()) {
+			if (task.status !== "running" && task.status !== "blocked") continue;
+			const anchorId = task.workerId === undefined ? Number.NaN : Number(task.workerId);
+			if (Number.isFinite(anchorId)) {
+				this.anchors.set(task.id, anchorId as TaskId<WorkerTaskResult>);
+				reattach.push({ task, anchorId: anchorId as TaskId<WorkerTaskResult> });
 				continue;
 			}
-			const task = this.tasks.get(rec.taskId);
-			if (task && (task.status === "running" || task.status === "blocked" || task.status === "queued")) {
-				task.status = "failed";
-				task.error = "daemon restarted while this task was running";
-				task.updatedAt = Date.now();
-				this.deps.store.upsertTask(task);
-				orphaned.push(task);
-			}
-			this.deps.store.deleteWorker(rec.id);
-			this.deps.threads.removeWorker(rec.id);
-			this.deps.onOrphanedWorker?.(rec.id, rec.taskId);
+			task.status = "failed";
+			task.error = "the daemon restarted and this task has no worker";
+			task.updatedAt = Date.now();
+			this.deps.store.upsertTask(task);
+			orphaned.push(task);
 		}
 		// Queued tasks with no worker: put them back on the dispatch queue.
 		for (const task of this.listTasks()) {
@@ -2426,7 +2284,23 @@ export class RouterLayer {
 			}
 			metrics.counter("mir_tasks_interrupted_total", orphaned.length);
 		}
+		if (reattach.length > 0) {
+			void this.reattach(reattach).catch((err) => {
+				log.error("could not re-attach to the workers a restart left", { error: (err as Error).message });
+			});
+		}
 		if (this.dispatchQueue.length > 0) this.drainDispatchQueue();
+	}
+
+	/** Wait again for anchors that outlived the process that started them. */
+	private async reattach(pending: Array<{ task: Task; anchorId: TaskId<WorkerTaskResult> }>): Promise<void> {
+		const runs = await this.runsNow();
+		for (const { task, anchorId } of pending) {
+			void runs
+				.waitWorker(anchorId)
+				.then((outcome) => this.settleWorker(task.id, outcome))
+				.catch((err) => this.settleWorkerFailure(task.id, (err as Error).message));
+		}
 	}
 
 	/** Queue a system signal for the Router (MCP changes, watchdog notes, …). */
@@ -2444,15 +2318,25 @@ export class RouterLayer {
 		return Array.from(this.tasks.values());
 	}
 
+	/**
+	 * The Router's view of its Workers: one per live anchor.
+	 *
+	 * A Worker has no heartbeat to report — `pi.live` is the record of what it is doing — so the
+	 * task's own last update is the closest honest thing to "when did this last move".
+	 */
 	listWorkers(): WorkerInfo[] {
-		return Array.from(this.workers.values(), (w) => ({
-			id: w.workerId,
-			taskId: w.taskId,
-			status: w.status,
-			threadIds: w.threadIds,
-			lastHeartbeat: w.lastHeartbeat,
-			progress: w.progress,
-		}));
+		const out: WorkerInfo[] = [];
+		for (const [taskId, anchorId] of this.anchors) {
+			const task = this.tasks.get(taskId);
+			out.push({
+				id: String(anchorId),
+				taskId,
+				status: workerStatusOf(task),
+				threadIds: this.workerThreads.get(taskId) ?? [],
+				lastHeartbeat: task?.updatedAt ?? Date.now(),
+			});
+		}
+		return out;
 	}
 
 	/** Snapshot for the Watchdog and for `/healthz`. */
@@ -2464,7 +2348,7 @@ export class RouterLayer {
 			queueDepth: this.inbox.length,
 			draining: this.draining,
 			dispatchQueue: this.dispatchQueue.length,
-			workers: this.workers.size,
+			workers: this.anchors.size,
 			tasks: this.tasks.size,
 		};
 	}
@@ -2514,8 +2398,6 @@ export class RouterLayer {
 		this.disposed = true;
 		if (this.drainTimer) clearTimeout(this.drainTimer);
 		this.drainTimer = null;
-		for (const timer of this.helloTimers.values()) clearTimeout(timer);
-		this.helloTimers.clear();
 		// An in-flight turn may still touch the store; the Harness is what settles it,
 		// and closing it waits for the work it owns.
 		if (this.turnInFlightSince > 0 && this.turn.originThreadId !== undefined) {
@@ -2527,3 +2409,13 @@ export class RouterLayer {
 
 /** TaskStatus is re-exported for callers that only import the router. */
 export type { TaskStatus };
+
+/** A Worker's status, as a person reading the dashboard would say it. */
+function workerStatusOf(task: Task | undefined): WorkerInfo["status"] {
+	if (task === undefined) return "failed";
+	if (task.status === "running") return "busy";
+	if (task.status === "queued") return "idle";
+	if (task.status === "blocked") return "blocked";
+	if (task.status === "failed" || task.status === "cancelled") return "failed";
+	return "done";
+}

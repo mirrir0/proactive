@@ -23,8 +23,8 @@ search, a build, a test run, a `git` call. Run it normally and read the result.
 **A server or a watcher is a job.** Start it with `background: true` when it does not
 exit on its own, then read what it wrote with `job_output` — **polling, yourself**.
 Nothing notifies you when a job finishes: there is no wake-up, no callback, and no new
-turn with the result. A Worker that writes "I'll wait for it to come back" is waiting
-for a message nobody sends, and will say the same sentence until its turn ends.
+run with the result. A Worker that writes "I'll wait for it to come back" is waiting
+for a message nobody sends, and will say the same sentence until its run ends.
 
 The job belongs to the task that started it — when the task is stopped, its jobs are
 stopped with it. Do not leave a process listening on a port behind a task that has

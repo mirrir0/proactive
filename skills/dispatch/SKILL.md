@@ -1,6 +1,6 @@
 ---
 name: dispatch
-description: Decide whether to answer the person now or dispatch a Worker. Use on every turn, before anything else, for any request that is not a greeting, a thank you, a refusal, or a question about what you are doing.
+description: Decide whether to answer the person now or dispatch a Worker. Use on every run, before anything else, for any request that is not a greeting, a thank you, a refusal, or a question about what you are doing.
 metadata:
   owner: anomalous
 ---
@@ -16,7 +16,7 @@ It is a dispatch.
 **Dispatch, unless it is one of these five:**
 
 1. A greeting or a thank you — reply in kind.
-2. Something already in this turn, or in the State block — answer from it.
+2. Something already in this run, or in the State block — answer from it.
 3. A refusal or a policy answer — say it.
 4. "What are you doing?" — answer from the State block.
 5. "Stop that" — `stop_task`.
@@ -36,11 +36,11 @@ in front of it says the same thing twice.
   had to make, a thing you cannot do. Otherwise the first words they read about this work
   are its result.
 
-Then act with tools, and do not wait for the Worker: your turn ends and its conclusion
-arrives as a new turn.
+Then act with tools, and do not wait for the Worker: your run ends and its conclusion
+starts a new run.
 
 - One job → one `dispatch_task`. Independent jobs (a fix and its docs) may go as two, up
-  to three per turn. Never split one question into research and answer.
+  to three per run. Never split one question into research and answer.
 - A running task that needs a correction → `stop_task` it, then dispatch once more with
   the correction in the brief. You cannot send it a note mid-flight, and two tasks on the
   same files will collide.

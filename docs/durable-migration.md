@@ -28,7 +28,7 @@ person typing mid-run waits for the next one.
 |---|---|---|---|
 | **0** | Make reality legible: `dist` matches `src`, and the write-path question is closed | — | none |
 | **1** | A hand is an `ExecutionEnv`, with a typed command gate | `hands/tools.ts` (264) | none |
-| **2** | The Router runs on a `Harness`: one Conversation per Thread, `mir.run`, tools as extensions, `afterRun` delivery, steering | ~1,500 from `router.ts` | none (ADR 0007 covers it) |
+| **2** | The Router runs on a `Harness`: one Conversation per Thread, `mir.run`, tools as extensions, `afterRun` delivery, steering | ~250 from `router.ts` | none (ADR 0007 covers it) |
 | **3** | Workers are task-owned conversations | `process-manager.ts` (271), `ipc.ts` (399), pm2 | ADR 0007 |
 | **4** | The trigger log becomes submissions | `events` table, boot replay | revisits ADR 0002 |
 
@@ -112,6 +112,18 @@ Three layers, three jobs — this is the part that will grow:
 ---
 
 ## Phase 2 — the Router on a `Harness`
+
+**Status: landed**, except for two things this phase did not need to finish:
+
+- **Steering** is plumbed (`RunLayer.run` submits `whenBusy: "steer"` when a run is
+  live) but the Router never reaches it, because it drains its inbox one run at a
+  time and awaits each. Wiring it means handing a mid-run trigger to the run layer
+  instead of the queue.
+- **`mir.run` as a document.** The rule is now a tested predicate (`run-rules.ts`)
+  rather than a closure, but it is still held in memory. Making it a conversation
+  document needs the reply tool to commit it, which is the same edit as steering.
+
+The section below describes the phase as planned; the code is where it landed.
 
 | today | after |
 |---|---|

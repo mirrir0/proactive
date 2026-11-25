@@ -93,19 +93,21 @@ a page left open overnight and a page opened just now agree. It refuses to start
 without `MIR_API_TOKEN`, takes the token in the query for the page (a browser cannot
 send a header for a navigation) and as a bearer for its API calls.
 
-## The turn prompt
+## What a run is given
 
-A turn's message is the inbound events, then **the journal**, then **this
-conversation** — the tail of the chat's thread, oldest first, ending where the batch
-begins so the person's own message is not said twice — then **the scratchpad**, then
-the state block, then the instructions. The conversation is there because the model's session is not this
-chat's: the log is what makes a turn answer *this* conversation. What goes in it
-is conversation only: what the person said, what the assistant said, a dispatch, a
-stop, a rename. Tool calls, tool results, hand calls and statuses are machinery
-and are left out — the answer already says whether the work worked.
+A run's message is the inbound events, then **the journal**, then **the
+scratchpad**, then the state block. **The conversation is not in it**: a Thread is
+one conversation in the Harness, so its transcript *is* the context and there is
+nothing to reconstruct. The instructions — the prompt and the invariants — are the
+run's system prompt, not part of the message.
+
+What the thread log holds is for people and for `read_log`: what the person said,
+what the assistant said, a dispatch, a stop, a rename. Tool calls, tool results,
+hand calls and statuses are machinery and are left out — the answer already says
+whether the work worked.
 
 A **conclusion** that lands in a chat is delivered there directly: recorded, the
-turn closed (`idle`), and said through the channel. No model turn follows, because
+run closed (`idle`), and said through the channel. No model turn follows, because
 the worker's words *are* the answer and a model asked to relay them says it twice.
 A conclusion in a work thread (no chat) keeps its `done` marker and still goes to
 the Router, which tells whatever channel asked.
@@ -114,21 +116,33 @@ the Router, which tells whatever channel asked.
 
 **Inbox** — the Router's single serialized queue. Triggers, worker conclusions,
 worker exits, recovery notices and system signals all enter it, and exactly one
-turn runs at a time.
+run goes at a time. It is the conversation's committed `pi.inbox`, not a field in
+memory, so a restart does not lose what arrived.
 
-**Batch** — the slice of the inbox folded into one Router prompt. Batching is a
-consequence of the turn being busy (§2.1), not a debounce: while idle a fixed
-window coalesces the first arrivals (never reset, so a steady stream cannot
-starve the Router); while a turn runs, everything that piles up goes into the
-next turn.
+**Batch** — what one run answers: the inputs a boundary placed together. Batching
+is a consequence of the run being busy, not a debounce: a submission arriving
+mid-run either steers it or waits for the next boundary, and the mode says which.
 
-**Turn** — one `prompt` + settle. A turn's **reply attribution** is evaluated
-only after the session is idle, so a queued follow-up cannot cause the fallback
-to post partial text.
+**Run** — the turns from an input to its final answer, and the unit the Router
+does one at a time. Its **reply attribution** is evaluated only after the run has
+settled, so a queued follow-up cannot cause the fallback to post partial text. A
+run is durable: it resumes at its last checkpoint after a restart, or ends
+`unanswered` with a reason.
 
-**Fallback reply** — if a turn produced no response-tool call and no dispatch,
-the model's plain text is delivered to the originating channel so the human still
-gets an answer.
+**Turn** — one model response and its tool calls. A run is one or more of them; a
+tool round is a turn, and so is the answer after it. `pi.live.run.turns` counts
+them while the run is live, and `maxTurns` bounds them, ending the run `unanswered`
+with `turn_limit`.
+
+**Submission** — one thing handed to a conversation: an input to answer, or an
+entry to write. It carries a mode, and the mode is the whole of the batching:
+`steer` joins a run already working (a person who says something while the Router
+is thinking), `followUp` waits for it to answer (a Worker's conclusion). A
+`requestId` makes a re-delivery idempotent.
+
+**Fallback reply** — if a run produced no response-tool call and no dispatch, the
+model's plain text is delivered to the originating channel so the human still gets
+an answer. It is the answer entry, not the run's narration stitched together.
 
 **Recovery notice** — an inbox item created at boot for each task that a restart
 interrupted. It exists so the Router tells the affected channel what happened

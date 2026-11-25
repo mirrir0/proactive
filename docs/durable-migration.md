@@ -29,8 +29,8 @@ person typing mid-run waits for the next one.
 | **0** | Make reality legible: `dist` matches `src`, and the write-path question is closed | — | none |
 | **1** | A hand is an `ExecutionEnv`, with a typed command gate | `hands/tools.ts` (264) | none |
 | **2** | The Router runs on a `Harness`: one Conversation per Thread, `mir.run`, tools as extensions, `afterRun` delivery, steering | ~250 from `router.ts` | none (ADR 0007 covers it) |
-| **3** | Workers are task-owned conversations | `process-manager.ts` (271), `ipc.ts` (399), pm2 | ADR 0007 |
-| **4** | The trigger log becomes submissions | `events` table, boot replay | revisits ADR 0002 |
+| **3** | Workers are task-owned conversations | `process-manager.ts` (271), `ipc.ts` (399), pm2 | ADR 0008 |
+| **4** | The Router's inbox becomes `pi.inbox`; the trigger log stays | the `InboxItem[]` array, batching | ADR 0009 |
 
 Phase 1 is worth doing whatever happens to 2–4: it deletes the most code per unit
 of risk, and it proves the env seam before the harness depends on it.
@@ -146,41 +146,61 @@ home for prompt text.
 
 ---
 
-## Phase 3 — Workers as task-owned conversations
+## Phase 3 — Workers as background anchor tasks
 
-`api.createConversation({ ownership: { kind: "task", taskId: api.taskId } })`
-plus `api.conversation(id)` is the documented subagent pattern. Aborting the call
-aborts the child; a crash resumes it; the parent is idle only once the child is.
+ADR 0008 decides the shape. `dispatch_task` commits a **background** task in the
+Router's conversation (`ownership: { kind: "conversation" }, background: true`,
+which is the only ownership that may be background); that anchor creates the
+Worker's conversation with `ownership: { kind: "task", taskId: anchor }`, submits
+the brief, waits, and admits the conclusion as a **follow-up** into the parent —
+which is the Router's next run.
+
+**Landed:** the prerequisite. A committed `mir.hand` names a conversation's hand,
+and `RunLayer` gives the Harness an env built from it (`src/hand-doc.ts`), so
+Phase 1's `HandExecutionEnv` is live and a Worker will run on a hand because its
+conversation says so.
+
+**Remaining**, as one unit — the task module alone would be dead code:
+
+1. `src/worker-task.ts`: the `defineTask` with `prepare` / `run` / `report` /
+   `done`, plus `dispatchWorker` on `RunLayer`.
+2. The Router adopts it: `spawnWorker`, `handleWorker*`, `failWorker`,
+   `reapWorker`, `persistWorker`, `pendingSpawns`, `helloTimers`, `deltaBuffers`
+   and `streamedByWorker` all go (54 references), and the conclusion path becomes
+   the follow-up the anchor admits.
+3. Delete `process-manager.ts`, `ipc.ts`, `worker-main.ts`, `worker.ts` and
+   `test/worker.test.ts` (−1,814 lines), and the `mir-worker-*` apps in
+   `ecosystem.config.cjs`. `pm2` keeps `start` / `stop` / `restart` for the
+   daemon.
+4. `CONTEXT.md`: **Worker**, **Control channel**, **Heartbeat** and the
+   Watchdog's stale-heartbeat recovery all change meaning — `pi.live` is the
+   liveness record and a task that made no progress is what the Watchdog looks
+   for.
 
 This is where ADR 0001 is actually reversed, and where the loss is real: no
 process boundary, so no `pm2 ls` and no `ps`. The replacement is
 `harness.watchTaskGraph()` and `pi.live`, which the dashboard already wants.
 
-## Phase 4 — the trigger log becomes submissions
+## Phase 4 — the Router's inbox becomes `pi.inbox`
 
-**Not designed.** This section exists so the phase is more than a table row; the decisions
-below are open, not taken.
+ADR 0009 decides it, and the decisions are taken rather than open:
 
-Today an inbound Event is written to the `events` table before it is processed, `id` is the
-primary key so a re-delivery is idempotent, events left `pending` by a crash are replayed at
-boot, and terminal events are pruned by retention. ADR 0002 decided all of that.
+- **The trigger log stays.** It is the durable account of every inbound Event, including the ones
+  that were ignored, and `docs/trace.md` reads it. A placed submission is consumed by the run that
+  answers it, so it cannot be that account.
+- **`pi.inbox` is the queue.** A Trigger that has passed both filters is admitted as a submission;
+  the Router's `InboxItem[]` array, `scheduleDrain`, `drainTimer`, `draining` and `maxBatchSize`
+  are deleted.
+- **Filters stay ahead of admission.** Transport verification, dedupe, the programmatic filter and
+  the semantic judge all run before a submission exists, so a rejection costs one row in the log
+  and no commit to a conversation.
+- **Retention is accepted and made visible.** Nothing can prune `runs.sqlite` — the library has no
+  delete path and `contextRetentionMs` / `documentRetentionMs` are memory, not storage. Growth is
+  documented, `mir_runs_db_bytes` is emitted hourly, and file rotation is the named escape hatch.
 
-A submission already carries the same three properties: admission is idempotent on `requestId`,
-a queued submission is committed in `pi.inbox` rather than in memory, and settlement is a record.
-So the phase is plausibly "delete the table and let the inbox be the queue".
-
-What has to be decided before it is a change:
-
-- **The record of what arrived.** ADR 0002 made the events table the durable account of every
-  inbound Event, including the ones that were ignored. A placed submission is not that: it is
-  consumed by the run that answers it. `docs/trace.md` reads a chat out of the durable state, and
-  it needs to keep being able to say what arrived and what became of it.
-- **Filtering's position.** Triggers pass a programmatic then a semantic filter before they reach
-  the Router. Submissions are admitted into a conversation, which is after that decision; either
-  the filters move ahead of admission, or the trigger log stays for the events that never became
-  triggers.
-- **Retention.** `pruneEvents` has a policy today. `pi.inbox` items leave when placed, and settled
-  submissions are records with no retention of their own.
+**Remaining:** the Router's inbox, which is entangled with phase 3 — a Worker's conclusion is
+already a follow-up submission once the anchor lands, so the array has no items left to carry
+except triggers and the system notices (`worker-exit`, `recovery`, `signal`) that are not inputs.
 
 ---
 

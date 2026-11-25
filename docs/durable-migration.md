@@ -135,10 +135,14 @@ removed, and it is tested through the real Harness in `run.test.ts`, both branch
 document's `stopped` on the dispatch path. The in-memory one also drives retry and the fallback,
 so removing it is a change to failure handling rather than to the run's etiquette.
 
-**Watch for:** the tool surface is rewritten against pi-durable's `defineTool`,
-which is not pi-coding-agent's. `promptSnippet` and `promptGuidelines` become
-`section()`s, so `ROUTER_PROMPT`, `ROUTER_INVARIANTS` and every `respond_*`
-description are an agent-surface change and must be reviewed as one.
+**The tool surface was adapted, not rewritten.** `run-tools.ts` translates a
+pi-coding-agent `ToolDefinition` into a durable `ToolRegistration`, so every tool kept its name,
+description and schema. Two fields have no counterpart and are **dropped**: `promptSnippet` and
+`promptGuidelines`. Nothing is functionally lost today — the instruction they carried ("always
+reply through `respond_<channel>`, never as plain text") is already in the Router's instructions
+block — but a tool that puts a rule *only* in `promptGuidelines` will have that rule silently
+ignored. If that becomes load-bearing, the rule belongs in a `section()`, which is pi-durable's
+home for prompt text.
 
 ---
 

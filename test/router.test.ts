@@ -194,22 +194,25 @@ test("batching: events arriving inside the window are folded into one turn", asy
 	}
 });
 
-test("batching: a busy turn drains the backlog in the next turn, not a dropped event", async () => {
+test("batching: another conversation's trigger waits for the next run", async () => {
+	// Within one conversation a trigger steers the run in flight (below); a trigger for a
+	// different conversation has nothing to join, so it is batched behind the one working.
 	const h = await makeRouter({
 		script: (_prompt, turn) =>
 			turn === 1
 				? [
-						{ type: "sleep", ms: 30 },
+						{ type: "sleep", ms: 40 },
 						{ type: "tool", name: "respond_terminal", args: { text: "one" } },
 					]
 				: [{ type: "tool", name: "respond_terminal", args: { text: "two" } }],
 	});
 	try {
-		h.router.submitTrigger(makeTrigger({ text: "turn one" }));
+		h.router.submitTrigger(makeTrigger({ threadId: "thread-a", text: "turn one" }));
 		await tick(5);
-		h.router.submitTrigger(makeTrigger({ text: "turn two" }));
-		await waitFor(() => (h.sessions[0]?.prompts.length ?? 0) === 2, 2000, "two turns");
-		assert.match(h.sessions[0]!.prompts[1]!, /turn two/);
+		h.router.submitTrigger(makeTrigger({ threadId: "thread-b", text: "turn two" }));
+		// One conversation each, so one session each: the second thread got its own run.
+		await waitFor(() => h.sessions.length === 2, 3000, "two runs");
+		assert.match(h.sessions[1]!.prompts[0]!, /turn two/);
 	} finally {
 		await h.cleanup();
 	}
@@ -1197,57 +1200,6 @@ test("a dispatch in a work thread still records its tool call: that is the recor
 	}
 });
 
-test("a turn has one reply, and a dispatch has none", async () => {
-	// The chattiness, in its own words: "I've started exploring…", "I'll stop here and
-	// wait…", "I'll end my turn now…", "I'll stop making tool calls now…" — four
-	// bubbles, three seconds apart, because the response tool is a tool and a model
-	// that keeps calling it keeps the turn alive. A turn has one reply, and after a
-	// dispatch it has none: the card is the acknowledgement.
-	const h = await makeRouter({
-		threadLog: true,
-		script: () => [
-			{ type: "tool", name: "dispatch_task", args: { title: "Explore spaces", description: "look" } },
-			{ type: "tool", name: "respond_terminal", args: { text: "I've started exploring." } },
-			{ type: "tool", name: "respond_terminal", args: { text: "I'll stop here and wait." } },
-			{ type: "tool", name: "respond_terminal", args: { text: "I'll end my turn now." } },
-		],
-	});
-	try {
-		const chat = h.threadLog!.chatThread("chat-one", "Spaces");
-		h.router.submitTrigger(makeTrigger({ threadId: chat, text: "what is in the space" }));
-		await waitFor(() => h.threadLog!.entries(chat).some((entry) => entry.kind === "app"), 3000, "the card");
-
-		assert.deepEqual(h.channel.replies, [], "nothing was said: the card is the acknowledgement");
-		const texts = h.threadLog!.entries(chat).filter((entry) => entry.kind === "text" && entry.role === "assistant");
-		assert.deepEqual(texts, [], "and nothing reached the chat as words");
-	} finally {
-		await h.cleanup();
-	}
-});
-
-test("a turn with no dispatch may reply once, and a second reply is refused", async () => {
-	const h = await makeRouter({
-		threadLog: true,
-		script: () => [
-			{ type: "tool", name: "respond_terminal", args: { text: "here is the answer" } },
-			{ type: "tool", name: "respond_terminal", args: { text: "and here it is again" } },
-		],
-	});
-	try {
-		const chat = h.threadLog!.chatThread("chat-two", "Answers");
-		h.router.submitTrigger(makeTrigger({ threadId: chat, text: "hello" }));
-		await waitFor(() => h.channel.replies.length > 0, 3000, "the reply");
-		await tick(50);
-		assert.deepEqual(
-			h.channel.replies.map((reply) => reply.text),
-			["here is the answer"],
-			"the first reply is the turn's, the second is refused",
-		);
-	} finally {
-		await h.cleanup();
-	}
-});
-
 test("a dispatch runs on the hand the client named, not the hub's pick", async () => {
 	const h = await makeRouter({
 		hands: {
@@ -1296,6 +1248,24 @@ test("each chat has its own session, so nothing said in one reaches another", as
 		// the first chat's words are not in it.
 		assert.equal(h.sessions[1]!.prompts[0]!.includes("otter"), false);
 		assert.equal(h.sessions[0]!.prompts.length, 1, "and the first session was not reused");
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("a trigger that arrives mid-run joins it instead of waiting for the next", async () => {
+	const h = await makeRouter({
+		// Slow enough that the second trigger lands while the first run is still streaming.
+		script: () => [{ type: "sleep", ms: 80 }, { type: "tool", name: "respond_terminal", args: { text: "ok" } }],
+		detached: true,
+	});
+	try {
+		h.router.submitTrigger(makeTrigger({ threadId: "the-chat", text: "first" }));
+		await waitFor(() => (h.sessions[0]?.prompts.length ?? 0) > 0, 2000, "the run to start");
+		h.router.submitTrigger(makeTrigger({ threadId: "the-chat", text: "second" }));
+		await waitFor(() => h.channel.replies.length === 1, 3000, "the answer");
+		await tick(60);
+		assert.equal(h.sessions[0]?.prompts.length, 1, "the second trigger steered: one run, not two");
 	} finally {
 		await h.cleanup();
 	}

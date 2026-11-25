@@ -22,7 +22,6 @@ import type { MirStore } from "./store.ts";
 import { metrics, log } from "./telemetry.ts";
 import { redactSecrets } from "./security.ts";
 import type { RunSeam } from "./run.ts";
-import { replyVerdict } from "./run-rules.ts";
 import { skillCatalogue, useSkillTool } from "./skills.ts";
 import { JOURNAL_MAX_CHARS, type Journal } from "./journal.ts";
 import { cardUriFor } from "./mcp-app/card.ts";
@@ -380,15 +379,8 @@ export class RouterLayer {
 
 	private readonly recorder: ReplyRecorder = {
 		record: (channelId, text, ctx) => {
-			// The rule is a predicate, so a test asserts it without driving a turn.
-			const verdict = replyVerdict({
-				replied: this.turn.replies.length > 0,
-				dispatched: this.turn.dispatches,
-			});
-			if (!verdict.ok) {
-				metrics.counter("mir_router_replies_refused_total", 1, { reason: verdict.code });
-				return { ok: false, reason: verdict.reason };
-			}
+			// The refusal is the reply tool's, from the run's committed state (`run-tools.ts`): a
+			// second home for the rule is a second rule. Reaching here means the call was allowed.
 			this.turn.replies.push({ channelId, text, ctx, at: Date.now() });
 			metrics.counter("mir_router_replies_total", 1, { channel: channelId });
 // The product's channel writes into the thread itself; logging it here too would post it twice.
@@ -1228,6 +1220,23 @@ export class RouterLayer {
 		const said = trigger.text.trim();
 		if (said !== "" && PERSON_CHANNELS.has(trigger.channelId) && trigger.threadId !== undefined) {
 			this.record(trigger.threadId, { kind: "text", role: "user", text: said });
+		}
+		// A run is working on this conversation: the person's words join it, rather than wait for
+		// the next one. A trigger for another Thread, or an idle Router, queues as it always did.
+		const runKey = this.turn.originThreadId ?? SESSION_COLD;
+		if (this.turnInFlightSince !== 0 && runKey === (trigger.threadId ?? SESSION_COLD)) {
+			void this.steerIntoRun(trigger);
+			return;
+		}
+		this.push({ kind: "trigger", trigger, attempts: trigger.attempts ?? 0 });
+	}
+
+	/** Hand an input to the run in flight. If there is none after all, queue it. */
+	private async steerIntoRun(trigger: Trigger): Promise<void> {
+		const steered = await this.runs?.steer(trigger.threadId ?? SESSION_COLD, trigger.text).catch(() => false);
+		if (steered === true) {
+			metrics.counter("mir_router_steers_total", 1);
+			return;
 		}
 		this.push({ kind: "trigger", trigger, attempts: trigger.attempts ?? 0 });
 	}

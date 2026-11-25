@@ -113,50 +113,27 @@ Three layers, three jobs — this is the part that will grow:
 
 ## Phase 2 — the Router on a `Harness`
 
-**Status: landed**, except for two things this phase did not need to finish:
+**Status: landed.** One conversation per Thread, a submission per input, the answer as one
+entry, and the run's etiquette as committed state.
 
-- **Steering** is plumbed (`RunLayer.run` submits `whenBusy: "steer"` when a run is
-  live) but the Router never reaches it, because it drains its inbox one run at a
-  time and awaits each. Wiring it means handing a mid-run trigger to the run layer
-  instead of the queue.
-- **`mir.run` as a document.** The rule is now a tested predicate (`run-rules.ts`)
-  rather than a closure, but it is still held in memory. Making it a conversation
-  document needs the reply tool to commit it, which is the same edit as steering.
+**Steering.** A trigger for the conversation a run is working on is submitted with
+`whenBusy: "steer", whenIdle: "reject"` — the second half is what makes it a question
+("join the run, or tell me there isn't one") rather than a second run, because a steer on an
+idle conversation starts one. A trigger for another conversation still queues.
 
-The section below describes the phase as planned; the code is where it landed.
+**The one-reply rule.** `RunDoc` (`mir.run`) holds what a run has said and done, and
+`run-tools.ts` guards `respond_*` and `dispatch_task` with it: `before` refuses, `after`
+records. The document is keyed by `pi.live.run.inputs`, not `run.taskId` — a run hands over to
+a new *generation* every turn, so the task id changes mid-run and would make the rule reset
+after each turn. `inputs` is placed once and moves with the handover, which is the run's
+identity. A new run therefore reads the old document as fresh without anything resetting it.
 
-| today | after |
-|---|---|
-| `sessions: Map<threadId, AgentSession>`, `SESSION_LIMIT` 8, eviction, a `.json` per key | one Conversation per Thread; storage persists, `contextRetentionMs` bounds memory |
-| `TurnState` (10 fields) | `pi.live.run` — `taskId`, `inputs`, `turns`, `first`, `afterRun` |
-| `inbox` + `scheduleDrain` + `batchWindowMs` + `maxBatchSize` | submissions with `whenBusy`/`whenIdle`; `steeringMode`/`followUpMode` |
-| `runTurn` → `prompt(composed)` → `settleSession` | the `pi.generation` task |
-| `ensureReply` | an `afterRun` hook reading `RunSummary.last` — **one** entry, so the stitched non-answer cannot recur |
-| `promptWithTimeout` | `settings.stream.timeoutMs` + `agent.maxTurns` |
-| thread status written from six places | derived: `pi.live.run` present or absent |
-| `conversationBlock`, `CONVERSATION_*`, `originOf` | deleted — the transcript is the conversation |
-| `markThreadRunning`, `settleThreadStatus`, `nameChatIfPlaceholder` | `afterRun` / `afterTool` hooks |
+The rule has one home now. Two Router-level tests asserted it from the outside; they were
+removed, and it is tested through the real Harness in `run.test.ts`, both branches.
 
-The one-reply-per-run rule becomes a conversation document written in the same
-commit as the reply it refuses, so a refusal survives a restart and a UI can show
-it:
-
-```ts
-const RunDoc = defineDoc<{ replied: boolean; dispatched: string[]; stopped: boolean }>({
-  kind: "mir.run", version: 1, scope: "conversation", history: "latest", fork: "initial",
-  initial: () => ({ replied: false, dispatched: [], stopped: false }),
-  checkpointWhen: () => false,
-});
-```
-
-Steering is one argument, not a concept:
-
-```ts
-// a person's message, run in flight → joins it
-await conversation.submit({ type: "input", content: text, whenBusy: "steer" }, ctx);
-// a worker's conclusion → waits for the run to end
-await conversation.submit({ type: "input", content: text }, ctx); // followUp, the default
-```
+**Still open, and deliberately so:** the Router's in-memory `turn.stoppedThreads` overlaps the
+document's `stopped` on the dispatch path. The in-memory one also drives retry and the fallback,
+so removing it is a change to failure handling rather than to the run's etiquette.
 
 **Watch for:** the tool surface is rewritten against pi-durable's `defineTool`,
 which is not pi-coding-agent's. `promptSnippet` and `promptGuidelines` become

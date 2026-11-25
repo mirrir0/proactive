@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { MemoryStorage, defineTool } from "@earendil-works/pi-durable";
 import { defineTool as defineCodingTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { toRunTool } from "../src/run-tools.ts";
+import { toRunTool, toRunTools } from "../src/run-tools.ts";
 import { RunLayer, type RunLayerOptions } from "../src/run.ts";
 import { scriptedModels, type ModelScript } from "./helpers/scripted-models.ts";
 
@@ -192,3 +192,142 @@ test("a coding-agent tool runs inside a run, and a refusal is a result the model
 		await runs.dispose();
 	}
 });
+
+// ---------------------------------------------------------------------------
+// The one-reply rule, as committed state
+// ---------------------------------------------------------------------------
+
+test("a second reply is refused from committed state, and a new run starts fresh", async () => {
+	const said: string[] = [];
+	const reply = defineCodingTool({
+		name: "respond_terminal",
+		label: "Reply",
+		description: "Say something to the person",
+		parameters: Type.Object({ text: Type.String() }),
+		async execute(_id, params) {
+			said.push(params.text);
+			return { content: [{ type: "text" as const, text: `said: ${params.text}` }], details: {} };
+		},
+	});
+	const { layer, scripted } = open(
+		({ turn }) =>
+			turn === 1
+				? { toolCalls: [{ name: "respond_terminal", arguments: { text: "first" } }] }
+				: turn === 2
+					? { toolCalls: [{ name: "respond_terminal", arguments: { text: "second" } }] }
+					: { text: "done" },
+		{ tools: toRunTools([reply]) },
+	);
+	const runs = await layer;
+	try {
+		await runs.run("thread-1", "say one thing");
+
+		// The first call ran; the second was refused before it could, and the model read why.
+		assert.deepEqual(said, ["first"], "the second reply never reached the tool");
+		assert.equal(scripted.requests.length, 3, "the model went on after the refusal");
+
+		// A new run on the same conversation: the document belongs to the old run, so it reads fresh.
+		const again = await runs.run("thread-1", "say another thing");
+		assert.equal(again.answer, "done");
+	} finally {
+		await runs.dispose();
+	}
+});
+
+test("a dispatch is recorded, so the reply after it is refused", async () => {
+	const dispatch = defineCodingTool({
+		name: "dispatch_task",
+		label: "Dispatch",
+		description: "Start work",
+		parameters: Type.Object({ title: Type.String() }),
+		async execute(_id, params) {
+			return {
+				content: [{ type: "text" as const, text: `dispatched ${params.title}` }],
+				details: { taskId: `task-${params.title}` },
+			};
+		},
+	});
+	const announcements: string[] = [];
+	const reply = defineCodingTool({
+		name: "respond_terminal",
+		label: "Reply",
+		description: "Say something",
+		parameters: Type.Object({ text: Type.String() }),
+		async execute(_id, params) {
+			announcements.push(params.text);
+			return { content: [{ type: "text" as const, text: "said it" }], details: {} };
+		},
+	});
+	const { layer, scripted } = open(
+		({ turn }) =>
+			turn === 1
+				? { toolCalls: [{ name: "dispatch_task", arguments: { title: "build" } }] }
+				: turn === 2
+					? { toolCalls: [{ name: "respond_terminal", arguments: { text: "announcing" } }] }
+					: { text: "done" },
+		{ tools: toRunTools([dispatch, reply]) },
+	);
+	const runs = await layer;
+	try {
+		await runs.run("thread-1", "do it");
+		assert.deepEqual(announcements, [], "the announcement after a dispatch never reached the tool");
+		assert.equal(scripted.requests.length, 3, "the model went on after the refusal");
+	} finally {
+		await runs.dispose();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// Steering
+// ---------------------------------------------------------------------------
+
+test("steer joins a run that is working, and says so when there is none", async () => {
+	let release: (() => void) | undefined;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const scripted = scriptedModels({
+		script: async ({ turn }) => {
+			if (turn === 1) await gate;
+			return { text: `answer ${String(turn)}` };
+		},
+	});
+	const runs = await RunLayer.open({
+		storage: new MemoryStorage(),
+		models: scripted.models,
+		model: { provider: "scripted", modelId: "scripted-1" },
+	});
+	try {
+		// Nothing has run yet: there is no run to join.
+		assert.equal(await runs.steer("thread-1", "early"), false);
+
+		const first = runs.run("thread-1", "one");
+		await waitUntil(async () => (await runs.live("thread-1"))?.run !== undefined, "a live run");
+
+		assert.equal(await runs.steer("thread-1", "two"), true, "the live run takes it");
+		release?.();
+		await first;
+
+		// Delivered, not lost. Whether it joined that run or started the next one is the library's
+		// boundary decision: with no tool calls the run may answer first, and the steer becomes the
+		// next run's input. Either way the model is given it.
+		await waitUntil(
+			async () => scripted.requests.some((request) => request.messages.some((m) => m.text.includes("two"))),
+			"the steered input to reach the model",
+		);
+
+		// And with the run over, steering is a question with the answer no.
+		assert.equal(await runs.steer("thread-1", "late"), false);
+	} finally {
+		await runs.dispose();
+	}
+});
+
+async function waitUntil(check: () => Promise<boolean>, what: string, timeoutMs = 2000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await check()) return;
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	throw new Error(`timed out waiting for ${what}`);
+}

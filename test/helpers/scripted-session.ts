@@ -217,6 +217,12 @@ export function scriptedRuns(options: ScriptedSessionOptions): {
 			await session.waitForIdle();
 			return { answer: session.lastAnswer, steered: false };
 		},
+		// A run is live exactly while its session streams, which is the condition the Router checks.
+		// The steered text is not delivered into the script: what a test asserts here is the Router's
+		// decision not to start a second prompt, and `run.test.ts` proves delivery against the Harness.
+		async steer(key: string) {
+			return byKey.get(key)?.isStreaming ?? false;
+		},
 		async abort(key: string) {
 			await byKey.get(key)?.abort();
 		},

@@ -13,6 +13,7 @@
  */
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { markStopped, runKeyOf } from "./run-doc.ts";
 import {
 	AssistantEntry,
 	Harness,
@@ -58,6 +59,8 @@ export interface RunLinks {
 export interface RunSeam {
 	/** One input for one Thread: a run in flight is steered, an idle one starts. */
 	run(threadId: string, input: string): Promise<RunResult>;
+	/** Deliver an input into the run already working; false when nothing is working. */
+	steer(threadId: string, input: string): Promise<boolean>;
 	/** Stop this Thread's run. */
 	abort(threadId: string): Promise<void>;
 	dispose(): Promise<void>;
@@ -138,12 +141,38 @@ export class RunLayer implements RunSeam {
 		return { answer: textOf(entry), steered: busy };
 	}
 
-	/** Stop this Thread's run: queued inputs are withdrawn and its tasks aborted. */
+	/**
+	 * Deliver an input into the run already working, or say there is none. `whenIdle: "reject"`
+	 * is what makes this a question rather than a second run: a steer on an idle conversation
+	 * would start one, and the Router is what decides whether a new run should start.
+	 */
+	async steer(threadId: string, input: string): Promise<boolean> {
+		const id = this.links.get(threadId);
+		if (id === undefined) return false;
+		const conversation = await this.harness.conversation(id, this.context);
+		if (conversation === undefined) return false;
+		try {
+			await conversation.submit(
+				{ type: "input", content: input, whenBusy: "steer", whenIdle: "reject" },
+				this.context,
+			);
+			return true;
+		} catch {
+			// `ConversationIdle`: nothing is working, so the caller queues it as the next run.
+			return false;
+		}
+	}
+
+	/** Stop this Thread's run: queued inputs are withdrawn, its tasks aborted, and the stop recorded. */
 	async abort(threadId: string): Promise<void> {
 		const id = this.links.get(threadId);
 		if (id === undefined) return;
 		const conversation = await this.harness.conversation(id, this.context);
-		await conversation?.abort(this.context);
+		if (conversation === undefined) return;
+		const live = await this.harness.snapshot(LiveDoc, id, this.context);
+		await conversation.abort(this.context);
+		// Committed after the abort, so a dispatch the model had already started cannot slip past it.
+		if (live?.run !== undefined) await markStopped(conversation, runKeyOf(live), this.context);
 	}
 
 	/** The live state a UI reads: the run, its turns, its tool calls, why it failed. */

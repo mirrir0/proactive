@@ -29,7 +29,7 @@ person typing mid-run waits for the next one.
 | **0** | Make reality legible: `dist` matches `src`, and the write-path question is closed | — | none |
 | **1** | A hand is an `ExecutionEnv`, with a typed command gate | `hands/tools.ts` (264) | none |
 | **2** | The Router runs on a `Harness`: one Conversation per Thread, `mir.run`, tools as extensions, `afterRun` delivery, steering | ~250 from `router.ts` | none (ADR 0007 covers it) |
-| **3** | Workers are task-owned conversations | `process-manager.ts` (271), `ipc.ts` (399), pm2 | ADR 0008 |
+| **3** | Workers are task-owned conversations | `process-manager.ts` (271), `ipc.ts` (399), `worker-main.ts` (313), `worker.ts` (620) | ADR 0008 |
 | **4** | The Router's inbox becomes `pi.inbox`; the trigger log stays | the `InboxItem[]` array, batching | ADR 0009 |
 
 Phase 1 is worth doing whatever happens to 2–4: it deletes the most code per unit
@@ -148,38 +148,39 @@ home for prompt text.
 
 ## Phase 3 — Workers as background anchor tasks
 
-ADR 0008 decides the shape. `dispatch_task` commits a **background** task in the
-Router's conversation (`ownership: { kind: "conversation" }, background: true`,
-which is the only ownership that may be background); that anchor creates the
-Worker's conversation with `ownership: { kind: "task", taskId: anchor }`, submits
-the brief, waits, and admits the conclusion as a **follow-up** into the parent —
-which is the Router's next run.
+**Landed.** ADR 0008 decides the shape; this is what it looks like now.
 
-**Landed:** the prerequisite. A committed `mir.hand` names a conversation's hand,
-and `RunLayer` gives the Harness an env built from it (`src/hand-doc.ts`), so
-Phase 1's `HandExecutionEnv` is live and a Worker will run on a hand because its
-conversation says so.
+`dispatch_task` commits a **background** task in the Router's conversation
+(`ownership: { kind: "conversation" }, background: true`, the only ownership that
+may be background). That anchor owns the Worker's conversation and drives its one
+run:
 
-**Remaining**, as one unit — the task module alone would be dead code:
+1. **`prepare`** — create the child conversation with `ownership: { kind: "task",
+   taskId: anchor }`, its agent (model, tools, instructions, `cwd`) and its
+   `mir.hand` and `mir.task` documents. The child id goes in the checkpoint.
+2. **`run`** — one submission carrying the brief (`src/task-message.ts`), one
+   `wait`. `requestId` makes a rerun answer once.
+3. The anchor's outcome carries the child's id; the Router reads the words from
+   the child's transcript, so there is one copy and one owner.
 
-1. `src/worker-task.ts`: the `defineTask` with `prepare` / `run` / `report` /
-   `done`, plus `dispatchWorker` on `RunLayer`.
-2. The Router adopts it: `spawnWorker`, `handleWorker*`, `failWorker`,
-   `reapWorker`, `persistWorker`, `pendingSpawns`, `helloTimers`, `deltaBuffers`
-   and `streamedByWorker` all go (54 references), and the conclusion path becomes
-   the follow-up the anchor admits.
-3. Delete `process-manager.ts`, `ipc.ts`, `worker-main.ts`, `worker.ts` and
-   `test/worker.test.ts` (−1,814 lines), and the `mir-worker-*` apps in
-   `ecosystem.config.cjs`. `pm2` keeps `start` / `stop` / `restart` for the
-   daemon.
-4. `CONTEXT.md`: **Worker**, **Control channel**, **Heartbeat** and the
-   Watchdog's stale-heartbeat recovery all change meaning — `pi.live` is the
-   liveness record and a task that made no progress is what the Watchdog looks
-   for.
+A Worker's control tools (`release_event`, `unsubscribe_thread`, `message`,
+`stop_task`, `dispatch_task`) resolve which task they are from the conversation's
+`mir.task` and call the Router through `WorkerControls`. There is no protocol
+because there is one process.
 
-This is where ADR 0001 is actually reversed, and where the loss is real: no
-process boundary, so no `pm2 ls` and no `ps`. The replacement is
-`harness.watchTaskGraph()` and `pi.live`, which the dashboard already wants.
+`src/hand-tools.ts` adds `exec`, argv only: the library's `bash` takes a shell
+string and a hand refuses those, so a hand needs one tool the library lacks.
+
+**Deleted:** `process-manager.ts`, `ipc.ts`, `worker-main.ts`, `worker.ts`, and
+`test/worker.test.ts` — 1,814 lines. pm2 starts one app.
+
+**Lost, deliberately and recorded:** a Worker has no heartbeat and no hello
+(`pi.live` is the liveness record, and a task that stopped moving is what the
+Watchdog looks for); its narration is one entry, not a delta stream, so the
+coalescing and the streamed-answer dedupe went with it; and **MCP and codemode are
+not offered to a Worker** until the daemon owns the connections — `connected-services`
+is deleted rather than left naming tools that do not exist, and `CONTEXT.md` says
+so. Restoring them is the first thing phase 3.5 should do.
 
 ## Phase 4 — the Router's inbox becomes `pi.inbox`
 

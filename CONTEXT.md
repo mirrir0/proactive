@@ -18,8 +18,9 @@ conclusions to the Router, which decides what the user sees.
 
 **Task** — a unit of work handed to a Worker: an identity, a title, a
 description, an owning Thread (optional), and a status
-(`queued → running → done | failed | cancelled`). `queued` means "accepted, no
-Worker slot yet".
+(`queued → running → blocked → done | failed | cancelled`). `queued` means
+"accepted, no Worker slot yet"; `blocked` means "running, and waiting on something
+that is not this Worker" — a hand that went away, a question asked of a person.
 
 **Thread** — the ordered stream of Events about one object: a GitHub PR, an IM
 topic, an email chain. Threads are many-to-many with Workers (subscription), and
@@ -264,9 +265,12 @@ policies, and record an incident.
 ## Durable State
 
 **MirStore** — the daemon's durable state (`$MIR_STATE_DIR/mir.sqlite`, SQLite
-in WAL mode). Tables: `events` (trigger log), `tasks`, `workers`, `threads`,
-`subscriptions`, `objects`. It is the source of truth; the Router's maps are
-caches.
+in WAL mode; `MIR_STATE_DIR` defaults to the *data* directory, not the state
+one). Tables: `events` (trigger log), `tasks`, `workers`, `threads`,
+`thread_entries`, `subscriptions`, `objects` (spilled context), `scratchpad`,
+`endpoints` (hands), `work_items` (hand audit). It is the source of truth; the
+Router's maps are caches. A Worker keeps its own `workers.sqlite` under its
+state directory.
 
 **Trigger log** — the `events` table. `id` is the primary key, so re-delivery is
 idempotent (at-least-once input). Events left `pending` by a crash are replayed
@@ -322,7 +326,7 @@ batch size, queue depth, task duration p50/p95, replies, retries, watchdog
 findings. Exposed as Prometheus text on `MIR_METRICS_PORT`.
 
 **Trace** — one chat read end to end out of the durable state, read-only:
-`npm run trace` (docs/trace.md). The log is the flow; a trace is the flow in the
+`pnpm run trace` (docs/trace.md). The log is the flow; a trace is the flow in the
 order it happened, with the waiting and the pathologies counted. It is the
 instrument a change to the Router, a Worker's brief, or the hand a task runs on
 is argued from — so it reports facts with a code and never a verdict.

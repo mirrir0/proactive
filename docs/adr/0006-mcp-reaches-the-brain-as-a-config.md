@@ -1,7 +1,7 @@
-# 6. MCP reaches the brain as a config, and the stack keeps the call path
+# 0006 — MCP reaches the brain as a config, and the stack keeps the call path
 
-- Status: accepted
-- Date: 2026-11-12
+## Status
+Accepted (2026-11-12).
 
 ## Context
 
@@ -76,7 +76,7 @@ Worker calls a tool and makes no request of its own. The stack dials.
 
 ## What this replaced
 
-The design this ADR rejects — proxying calls over the brain socket — was
-sketched in `docs/proposals/mir-as-the-default-assistant.md` and dropped before
+The design this ADR rejects — proxying calls over the brain socket — was sketched
+in a proposal that never entered this repository and was dropped before
 implementation: it was ~450 lines across four frames and two sockets for a
 behaviour the stack's proxy already had.

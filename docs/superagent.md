@@ -1,8 +1,14 @@
-> The original article is in Chinese. This is a machine translation.
-> 
+# The Super-agent architecture
 
-> This article discusses architectural ideas. It is not an introduction to existing features of DeepSeek Harness.
-> 
+> **Not canon.** A machine translation of a third-party article, kept for the reasoning
+> behind the two-level Router/Worker design. It describes an idea, not this codebase:
+> names, modules and behaviour here are the ones in `CONTEXT.md` and `src/`. Do not edit
+> it to match the code, and do not treat a claim in it as a fact about this system.
+>
+> The original article is in Chinese. This is a machine translation. It discusses
+> architectural ideas; it is not an introduction to existing features of DeepSeek
+> Harness. Image captions in the original were dropped in translation.
+
 
 ## **1. Super-agent**
 

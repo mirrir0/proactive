@@ -1,8 +1,9 @@
 # 0007 — A run is a durable conversation, not a pm2 process
 
 ## Status
-Proposed. Supersedes ADR 0001 for the Worker topology; leaves ADR 0002 standing
-for the trigger log and the task table.
+Accepted (2026-11-24). Supersedes ADR 0001 for the Worker topology; leaves ADR 0002
+standing for the trigger log and the task table. `docs/durable-migration.md` carries the
+phases that implement it, and phase 3 is the one that carries the Worker half.
 
 ## Context
 

@@ -25,6 +25,7 @@ import type { MirStore } from "./store.ts";
 import { metrics, log } from "./telemetry.ts";
 import { redactSecrets } from "./security.ts";
 import { createPiSession, settleSession, type AgentSessionLike, type SessionFactory } from "./session.ts";
+import { replyVerdict } from "./run-rules.ts";
 import { brainResourceLoader, ROLE_SKILLS, skillCatalogue, useSkillTool } from "./skills.ts";
 import { JOURNAL_MAX_CHARS, type Journal , safeName } from "./journal.ts";
 import { cardUriFor } from "./mcp-app/card.ts";
@@ -383,23 +384,14 @@ export class RouterLayer {
 
 	private readonly recorder: ReplyRecorder = {
 		record: (channelId, text, ctx) => {
-// A turn has one reply; a further call is another bubble in a person's chat.
-			if (this.turn.replies.length > 0) {
-				metrics.counter("mir_router_replies_refused_total", 1, { reason: "second" });
-				return {
-					ok: false,
-					reason:
-						"You have already replied in this turn. Nothing more is delivered: stop calling tools and end the turn. The person has your words once.",
-				};
-			}
-// A dispatch is its own acknowledgement: the card says what started.
-			if (this.turn.dispatches.length > 0) {
-				metrics.counter("mir_router_replies_refused_total", 1, { reason: "after-dispatch" });
-				return {
-					ok: false,
-					reason:
-						"You have already dispatched, and the work is shown in the conversation with its own card. Do not announce it: end the turn and say nothing. The answer arrives when the work does.",
-				};
+			// The rule is a predicate, so a test asserts it without driving a turn.
+			const verdict = replyVerdict({
+				replied: this.turn.replies.length > 0,
+				dispatched: this.turn.dispatches,
+			});
+			if (!verdict.ok) {
+				metrics.counter("mir_router_replies_refused_total", 1, { reason: verdict.code });
+				return { ok: false, reason: verdict.reason };
 			}
 			this.turn.replies.push({ channelId, text, ctx, at: Date.now() });
 			metrics.counter("mir_router_replies_total", 1, { channel: channelId });

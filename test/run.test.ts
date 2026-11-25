@@ -7,6 +7,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MemoryStorage, defineTool } from "@earendil-works/pi-durable";
+import { defineTool as defineCodingTool } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { toRunTool } from "../src/run-tools.ts";
 import { RunLayer, type RunLayerOptions } from "../src/run.ts";
 import { scriptedModels, type ModelScript } from "./helpers/scripted-models.ts";
 
@@ -134,6 +137,57 @@ test("live state says a Thread is busy while its run works, and not after", asyn
 		await runs.run("thread-1", "hello");
 		const live = await runs.live("thread-1");
 		assert.equal(live?.run, undefined, "an answered run is not running");
+	} finally {
+		await runs.dispose();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// The tools a Router already has, inside a durable run
+// ---------------------------------------------------------------------------
+
+test("a coding-agent tool runs inside a run, and a refusal is a result the model reads", async () => {
+	const calls: string[] = [];
+	const tool = toRunTool(
+		defineCodingTool({
+			name: "dispatch_task",
+			label: "Dispatch a task",
+			description: "Start work",
+			parameters: Type.Object({ title: Type.String() }),
+			async execute(_id, params) {
+				calls.push(params.title);
+				return { content: [{ type: "text" as const, text: `dispatched ${params.title}` }], details: {} };
+			},
+		}),
+	);
+	const failing = toRunTool(
+		defineCodingTool({
+			name: "explode",
+			label: "Explode",
+			description: "Always fails",
+			parameters: Type.Object({}),
+			async execute(): Promise<never> {
+				throw new Error("the hand refused this");
+			},
+		}),
+	);
+	const { layer, scripted } = open(
+		({ turn }) =>
+			turn === 1
+				? { toolCalls: [{ name: "dispatch_task", arguments: { title: "fix the build" } }] }
+				: turn === 2
+					? { toolCalls: [{ name: "explode", arguments: {} }] }
+					: { text: "both done" },
+		{ tools: [tool, failing] },
+	);
+	const runs = await layer;
+	try {
+		const result = await runs.run("thread-1", "do both");
+		assert.equal(result.answer, "both done");
+		assert.deepEqual(calls, ["fix the build"], "the tool really ran, with the arguments the model gave");
+		// A thrown error is a tool result, not a lost turn: the run carried on to a third request.
+		assert.equal(scripted.requests.length, 3);
+		assert.match(scripted.requests[2]?.messages.map((m) => m.text).join("\n") ?? "", /the hand refused this/);
 	} finally {
 		await runs.dispose();
 	}

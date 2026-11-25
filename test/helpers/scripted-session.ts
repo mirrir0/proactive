@@ -11,6 +11,7 @@
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { AgentSessionLike, SessionFactory } from "../../src/session.ts";
+import type { RunSeam } from "../../src/run.ts";
 
 export type Step =
 	| { type: "text"; text: string }
@@ -35,6 +36,8 @@ export class ScriptedSession implements AgentSessionLike {
 	readonly customMessages: string[] = [];
 	aborted = false;
 	disposed = false;
+	/** The text of the most recent prompt after its last tool call: what a run reports. */
+	lastAnswer = "";
 
 	private readonly listeners = new Set<(event: any) => void>();
 	/** The tool surface this session was created with, for a test that asserts it. */
@@ -63,6 +66,7 @@ export class ScriptedSession implements AgentSessionLike {
 	async prompt(text: string): Promise<void> {
 		if (this.disposed) throw new Error("session disposed");
 		this.prompts.push(text);
+		this.lastAnswer = "";
 		const turn = this.prompts.length;
 		const steps = await this.options.script(text, turn);
 		const run = this.runSteps(steps);
@@ -141,6 +145,8 @@ export class ScriptedSession implements AgentSessionLike {
 	private async runSteps(steps: Step[]): Promise<void> {
 		for (const step of steps) {
 			if (step.type === "text") {
+				// Text before a tool call is narration; the answer is what follows the last one.
+				this.lastAnswer += step.text;
 				this.emit({
 					type: "message_update",
 					assistantMessageEvent: { type: "text_delta", delta: step.text },
@@ -153,6 +159,7 @@ export class ScriptedSession implements AgentSessionLike {
 				continue;
 			}
 			if (step.type === "tool") {
+				this.lastAnswer = "";
 				const tool = this.currentTools().find((t) => (t as any).name === step.name);
 				if (!tool) throw new Error(`scripted session: unknown tool "${step.name}"`);
 				const args = (step.args ?? {}) as any;
@@ -181,4 +188,49 @@ export function scriptedFactory(options: ScriptedSessionOptions): {
 		return session;
 	};
 	return { factory, sessions };
+}
+
+/**
+ * The run seam over scripted sessions: one session per Thread, so `prompts`, `calls` and `tools`
+ * stay the observables a test asserts on, and a run reports its answer rather than its deltas.
+ */
+export function scriptedRuns(options: ScriptedSessionOptions): {
+	runs: RunSeam;
+	sessions: ScriptedSession[];
+	/** The instructions the Router handed over, which is the run's system prompt. */
+	readonly handed: { instructions: string };
+	useTools: (tools: ToolDefinition[], instructions?: string) => void;
+} {
+	const sessions: ScriptedSession[] = [];
+	const byKey = new Map<string, ScriptedSession>();
+	const handed = { instructions: "" };
+	let tools: ToolDefinition[] = [];
+	const runs: RunSeam = {
+		async run(key: string, prompt: string) {
+			let session = byKey.get(key);
+			if (session === undefined) {
+				session = new ScriptedSession(tools, options);
+				sessions.push(session);
+				byKey.set(key, session);
+			}
+			await session.prompt(prompt);
+			await session.waitForIdle();
+			return { answer: session.lastAnswer, steered: false };
+		},
+		async abort(key: string) {
+			await byKey.get(key)?.abort();
+		},
+		async dispose() {
+			for (const session of byKey.values()) await session.dispose();
+		},
+	};
+	return {
+		runs,
+		sessions,
+		handed,
+		useTools: (next, instructions) => {
+			tools = next;
+			if (instructions !== undefined) handed.instructions = instructions;
+		},
+	};
 }

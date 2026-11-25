@@ -54,6 +54,15 @@ export interface RunLinks {
 	set(threadId: string, conversationId: ConversationId): void;
 }
 
+/** What a caller needs of a run layer. Injected, so a test drives runs without a Harness. */
+export interface RunSeam {
+	/** One input for one Thread: a run in flight is steered, an idle one starts. */
+	run(threadId: string, input: string): Promise<RunResult>;
+	/** Stop this Thread's run. */
+	abort(threadId: string): Promise<void>;
+	dispose(): Promise<void>;
+}
+
 export interface RunResult {
 	/** The run's answer, or its last words when it ended without one. */
 	answer: string;
@@ -63,7 +72,7 @@ export interface RunResult {
 	steered: boolean;
 }
 
-export class RunLayer {
+export class RunLayer implements RunSeam {
 	private readonly options: RunLayerOptions;
 	private readonly harness: Harness;
 	private readonly conversations = new Map<string, ConversationId>();
@@ -87,6 +96,13 @@ export class RunLayer {
 			{
 				models: options.models,
 				registry,
+				// A brain that is idle must not be kept alive by a scheduler timer, for the same
+				// reason mir unrefs its own: something else (pm2, a socket) is what holds it open.
+				setTimer: (callback, delayMs) => {
+					const timer = setTimeout(callback, delayMs);
+					timer.unref?.();
+					return () => clearTimeout(timer);
+				},
 				...(options.streamTimeoutMs === undefined
 					? {}
 					: { settings: { stream: { timeoutMs: options.streamTimeoutMs } } }),

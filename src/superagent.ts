@@ -26,12 +26,10 @@ import {
 } from "./mcp-catalog.ts";
 import { MirStore, type StoredEvent } from "./store.ts";
 import { LlmSemanticJudge, ADMIT_ALL_JUDGE, type SemanticJudge } from "./policy.ts";
-import type { SessionFactory } from "./session.ts";
 import { metrics, log, startMetricsServer, type MetricsServerHandle } from "./telemetry.ts";
 import { secrets, redactSecrets } from "./security.ts";
 import { HandsHub } from "./hands/hub.ts";
 import { HandsServer } from "./hands/server.ts";
-import { HandExecutor } from "./hands/executor.ts";
 import { BrainServer } from "./api/server.ts";
 import { AnomalousChannel } from "./channels/anomalous.ts";
 import type { BrainHost } from "./api/protocol.ts";
@@ -40,6 +38,10 @@ import { Journal } from "./journal.ts";
 import { AppServer } from "./mcp-app/server.ts";
 import { instanceFile, removeInstance, writeInstance } from "./instance.ts";
 import { hashToken } from "./hands/protocol.ts";
+import { RunLayer } from "./run.ts";
+import { toRunTools } from "./run-tools.ts";
+import type { RunFactory } from "./router.ts";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { DashboardServer } from "./dashboard/server.ts";
 import type { HandStatus } from "./hands/protocol.ts";
 
@@ -47,8 +49,8 @@ export interface SuperAgentDeps {
 	channels: Channel[];
 	processManager?: WorkerSpawner;
 	onTurnComplete?: () => void;
-	/** Injectable session factory (tests). */
-	sessionFactory?: SessionFactory;
+	/** Injectable run layer (tests): the production one opens a Harness over the daemon's storage. */
+	runs?: RunFactory;
 	/** Injectable model runtime + model (tests). When given, no provider is contacted. */
 	modelRuntime?: any;
 	model?: any;
@@ -57,6 +59,7 @@ export interface SuperAgentDeps {
 export class SuperAgent {
 	private readonly deps: SuperAgentDeps;
 	private modelRuntime!: ModelRuntime;
+	/** The durable run layer: one conversation per Thread, over the daemon's own storage. */
 	private readonly config: SuperAgentConfig;
 	private readonly store: MirStore;
 	/** When this brain came up, for the dashboard's uptime. */
@@ -407,8 +410,20 @@ export class SuperAgent {
 		if (this.processManager instanceof ProcessManager) this.processManager.preflight();
 
 		this.router = await RouterLayer.create({
-			modelRuntime: this.modelRuntime,
-			model: this.model,
+			// The run layer closes over the Router's tools, so the Router makes it; this is
+			// where a durable Harness over the daemon's own storage comes from.
+			runs: async (tools, instructions) => {
+				if (this.deps.runs !== undefined) return this.deps.runs(tools, instructions);
+				const runs = await RunLayer.open({
+					storage: await openNodeSqliteStorage(join(this.config.stateDir, "runs.sqlite")),
+					models: this.modelRuntime,
+					model: { provider: this.model.provider, modelId: this.model.id },
+					tools: toRunTools(tools),
+					instructions,
+					...(this.config.routerTurnTimeoutMs > 0 ? { streamTimeoutMs: this.config.routerTurnTimeoutMs } : {}),
+				});
+				return runs;
+			},
 			config: this.config,
 			context: this.context,
 			threads: this.threads,
@@ -443,7 +458,6 @@ export class SuperAgent {
 				log.warn("orphaned worker from previous daemon generation", { worker: workerId, task: taskId });
 				void this.processManager.killWorker(taskId).catch(() => {});
 			},
-			sessionFactory: this.deps.sessionFactory,
 		});
 
 		this.watchdog = await Watchdog.create({
@@ -453,7 +467,6 @@ export class SuperAgent {
 			router: this.router,
 			store: this.store,
 			triggerSystem: this.triggerSystem,
-			sessionFactory: this.deps.sessionFactory,
 		});
 		this.watchdog.start();
 

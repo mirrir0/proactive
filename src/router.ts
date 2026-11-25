@@ -5,13 +5,10 @@
  */
 
 import {
-	SessionManager,
 	defineTool,
 	type AgentToolResult,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import { Type } from "typebox";
 import type { RouterStatus, SuperAgentConfig, Task, TaskStatus, Trigger, WorkerInfo } from "./types.ts";
 import type { Channel, ChannelEvent, ReplyContext, ReplyRecorder } from "./channels/types.ts";
@@ -24,10 +21,10 @@ import type { McpConfig } from "./mcp.ts";
 import type { MirStore } from "./store.ts";
 import { metrics, log } from "./telemetry.ts";
 import { redactSecrets } from "./security.ts";
-import { createPiSession, settleSession, type AgentSessionLike, type SessionFactory } from "./session.ts";
+import type { RunSeam } from "./run.ts";
 import { replyVerdict } from "./run-rules.ts";
-import { brainResourceLoader, ROLE_SKILLS, skillCatalogue, useSkillTool } from "./skills.ts";
-import { JOURNAL_MAX_CHARS, type Journal , safeName } from "./journal.ts";
+import { skillCatalogue, useSkillTool } from "./skills.ts";
+import { JOURNAL_MAX_CHARS, type Journal } from "./journal.ts";
 import { cardUriFor } from "./mcp-app/card.ts";
 import type { ScratchpadRow } from "./store.ts";
 import { newThreadId, type NewThreadEntry, type ThreadEntry, type ThreadLog } from "./threadlog.ts";
@@ -41,8 +38,6 @@ export interface RouterControl {
 }
 
 export interface RouterDependencies {
-	modelRuntime: any;
-	model: any;
 	config: SuperAgentConfig;
 	context: ContextManager;
 	threads: ThreadManager;
@@ -61,8 +56,8 @@ export interface RouterDependencies {
 	handRoots?: (endpointId: string) => string | undefined;
 	/** Called when a persisted worker is found dead at boot, so pm2 can clean it up. */
 	onOrphanedWorker?: (workerId: string, taskId: string) => void;
-	/** Injectable session factory (tests use a scripted session). */
-	sessionFactory?: SessionFactory;
+	/** The run layer, made with the tools this Router owns, so it closes over them. */
+	runs: RunFactory;
 	/** Hands: where execution happens, and the socket a Worker uses to reach it. */
 	hands?: { socketPath: string; listHands: () => HandStatus[] };
 	/** Served as a config, never as a proxy over the socket (ADR 0006). */
@@ -74,6 +69,9 @@ export interface RouterDependencies {
 	/** In a git repo, so a post-mortem can read what it believed at the time. */
 	journal?: Journal;
 }
+
+/** Builds the run layer with the tools this Router owns and the prompt it runs under. */
+export type RunFactory = (tools: ToolDefinition[], instructions: string) => Promise<RunSeam>;
 
 export interface TaskInput {
 	title: string;
@@ -144,7 +142,10 @@ interface TurnState {
 	stops: number;
 	/** A dispatch into one of them is refused. */
 	stoppedThreads: Set<string>;
-	captured: string;
+	/** The run's answer: one entry, so a narrated tool call is not stitched onto it. */
+	answer: string;
+	/** Why the run ended without an answer, when it did. */
+	failure?: string;
 	/** The fallback address for a reply that names none. */
 	originThreadId?: string;
 	/** The channel and event the turn is answering, so a dispatch can answer there too. */
@@ -157,7 +158,6 @@ interface TurnState {
 /** The key a trigger with no thread gets: the Router answering as itself. */
 const SESSION_COLD = "";
 /** How many conversations stay warm at once. */
-const SESSION_LIMIT = 8;
 
 /** The hand a tool result came from, when it came from one. */
 function handOfResult(result: unknown): { endpointId: string; op: string } | undefined {
@@ -182,7 +182,7 @@ function emptyTurn(
 		dispatches: [],
 		stops: 0,
 		stoppedThreads: new Set<string>(),
-		captured: "",
+		answer: "",
 		originThreadId,
 		...(originChannelId === undefined ? {} : { originChannelId }),
 		...(originEventId === undefined ? {} : { originEventId }),
@@ -349,12 +349,9 @@ export const ROUTER_TOOL_NAMES = [
 
 export class RouterLayer {
 	/** A shared session let one chat's context surface in another's answer. Capped, or it is a leak. */
-	private readonly sessions = new Map<string, AgentSessionLike>();
-	private readonly sessionUsedAt = new Map<string, number>();
-	private readonly sessionBusy = new Set<string>();
-	/** The session the turn in flight is using, so a capture lands in the right one. */
-	private activeSessionKey: string | null = null;
-	private sessionOptions!: Parameters<SessionFactory>[0];
+	/** The run layer: one conversation per Thread, owned by the Harness. Opened by the first turn. */
+	private runs: RunSeam | null = null;
+	private runsFactory!: () => Promise<RunSeam>;
 	private readonly deps: RouterDependencies;
 	private readonly config: SuperAgentConfig;
 	private readonly tasks = new Map<string, Task>();
@@ -373,7 +370,6 @@ export class RouterLayer {
 	private readonly inbox: InboxItem[] = [];
 	private turn: TurnState = emptyTurn();
 	/** A reply is the end of a turn; the model does not know that, so the loop is ended here. */
-	private endRequested = false;
 	private drainTimer: NodeJS.Timeout | null = null;
 	private draining = false;
 	private pendingSpawns = 0;
@@ -498,115 +494,17 @@ export class RouterLayer {
 	static async create(deps: RouterDependencies): Promise<RouterLayer> {
 		const router = new RouterLayer(deps);
 		const customTools = router.buildTools();
-		const factory = deps.sessionFactory ?? createPiSession;
-		const sessionManager = (() => {
-			try {
-				return deps.config.sessionDir
-					? SessionManager.open(deps.config.sessionDir)
-					: SessionManager.inMemory();
-			} catch (err) {
-				log.warn("router session file unreadable; starting in memory", {
-					path: deps.config.sessionDir,
-					error: (err as Error).message,
-				});
-				return SessionManager.inMemory();
-			}
-		})();
-		// A directory that holds nothing and means nothing: the Router has no filesystem,
-		// and the one pi names in its prompt should not be the host's source tree.
-		const routerCwd = join(deps.config.stateDir, "router");
-		mkdirSync(routerCwd, { recursive: true, mode: 0o700 });
-// Skills, not a template literal: the loader is allow-listed to the brain's own set.
-		const agentDir = join(deps.config.stateDir, "router-agent");
-		const resourceLoader = await brainResourceLoader({
-			cwd: routerCwd,
-			agentDir,
-			invariants: ROUTER_INVARIANTS,
-			skills: ROLE_SKILLS.router,
-			systemPrompt: [ROUTER_PROMPT, await skillCatalogue("router")].filter((part) => part !== "").join("\n\n"),
-			// No filesystem, so no path in the prompt: a cwd section is a directory the
-			// model quotes as if it were the person's.
-			hideCwd: true,
-		});
-		router.sessionOptions = {
-			cwd: routerCwd,
-			model: deps.model,
-			modelRuntime: deps.modelRuntime,
-			sessionManager,
-			thinkingLevel: deps.config.thinkingLevel,
-			noTools: "builtin",
-			agentDir,
-			resourceLoader,
-			customTools,
-		};
-		// No session is made here: a conversation's session is made by its first turn,
-		// so a brain that is started and never spoken to holds no model context at all.
+		// The prompt is the run's instructions: skills are read by `use_skill` from disk, so
+		// there is no loader and no session to configure, and no cwd to name.
+		// Invariants last: they are what must hold on every turn, and a skill may not restate them.
+		const systemPrompt = [ROUTER_PROMPT, await skillCatalogue("router"), ...ROUTER_INVARIANTS]
+			.filter((part) => part !== "")
+			.join("\n\n");
+		// Opened by the first turn, not here: a brain started and never spoken to holds no model
+		// context and no storage handle at all.
+		router.runsFactory = () => deps.runs(customTools, systemPrompt);
 		router.restore();
 		return router;
-	}
-
-	/** On disk when `sessionDir` is set, in memory otherwise. */
-	private async sessionFor(key: string): Promise<AgentSessionLike> {
-		const held = this.sessions.get(key);
-		if (held !== undefined) {
-			this.sessionUsedAt.set(key, Date.now());
-			return held;
-		}
-		const manager = this.sessionManagerFor(key);
-		const made = await (this.deps.sessionFactory ?? createPiSession)({
-			...this.sessionOptions,
-			...(manager === undefined ? {} : { sessionManager: manager }),
-		});
-		made.subscribe((event: any) => {
-			if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
-				// Only the turn that is running records what was said: a session that
-				// outlives its turn must not append to the next one's reply.
-				if (this.activeSessionKey === key) this.turn.captured += event.assistantMessageEvent.delta ?? "";
-			}
-			if (event.type === "auto_retry_end" && event.success === false) {
-				log.warn("router model retry exhausted", { error: event.finalError });
-			}
-		});
-		this.sessions.set(key, made);
-		this.sessionUsedAt.set(key, Date.now());
-		await this.evictSessions(key);
-		return made;
-	}
-
-	/** A transcript file per conversation, when the Router persists at all. */
-	private sessionManagerFor(key: string): any {
-		if (this.config.sessionDir === "") return SessionManager.inMemory();
-		try {
-			const name = key === SESSION_COLD ? "cold" : safeName(key);
-			return SessionManager.open(join(this.config.sessionDir, `${name}.json`));
-		} catch (err) {
-			log.warn("router session file unreadable; starting in memory", {
-				thread: key,
-				error: (err as Error).message,
-			});
-			return SessionManager.inMemory();
-		}
-	}
-
-	/** Keep the warm set small: the coldest session that is not mid-turn goes. */
-	private async evictSessions(keep: string): Promise<void> {
-		while (this.sessions.size > SESSION_LIMIT) {
-			const coldest = [...this.sessionUsedAt.entries()]
-				.filter(([id]) => id !== keep && !this.sessionBusy.has(id))
-				.sort((a, b) => a[1] - b[1])[0];
-			if (coldest === undefined) return;
-			const [id] = coldest;
-			const session = this.sessions.get(id);
-			this.sessions.delete(id);
-			this.sessionUsedAt.delete(id);
-			await session?.dispose().catch(() => {});
-			metrics.counter("mir_router_sessions_evicted_total");
-		}
-	}
-
-	/** Every session the Router is holding, for an abort or a shutdown. */
-	private heldSessions(): AgentSessionLike[] {
-		return [...this.sessions.values()];
 	}
 
 	// ----- Tools the Router uses to act -----
@@ -1377,16 +1275,12 @@ export class RouterLayer {
 		// The turn knows the channel and event it is answering, so a dispatch it
 		// makes can inherit them: a task with no channel answers nobody.
 		this.turn = emptyTurn(origin?.threadId, origin?.channelId, origin?.id, origin?.hand);
-		this.endRequested = false;
 		// The thread's state is the turn's own: a client that shows "thinking" is reading
 		// this, and a turn that only ends would leave it thinking forever.
 		this.markThreadRunning(this.turn.originThreadId);
-		// The turn's conversation is the one the batch came from: its own session, so
+		// The turn's conversation is the one the batch came from: its own transcript, so
 		// nothing it was told in another chat can reach this answer.
-		const sessionKey = this.turn.originThreadId ?? SESSION_COLD;
-		const session = await this.sessionFor(sessionKey);
-		this.sessionBusy.add(sessionKey);
-		this.activeSessionKey = sessionKey;
+		const runKey = this.turn.originThreadId ?? SESSION_COLD;
 		this.turnInFlightSince = Date.now();
 		metrics.gauge("mir_router_turn_in_flight", 1);
 		await this.loadJournal();
@@ -1398,10 +1292,13 @@ export class RouterLayer {
 			queue: this.inbox.length,
 		});
 		try {
-			await this.promptWithTimeout(session, prompt);
-			// The turn (including any queued follow-ups) must be settled before we
-			// judge whether the model replied — otherwise attribution races the model.
-			await settleSession(session);
+			// The run settles before we judge whether the model replied, so attribution
+			// cannot race it. Its answer is one entry: a run that narrated a tool call and
+			// then answered says the answer, not both.
+			this.runs ??= await this.runsFactory();
+			const result = await this.runs.run(runKey, prompt);
+			this.turn.answer = result.answer;
+			this.turn.failure = result.failure;
 			await this.ensureReply(batch);
 			const duration = Date.now() - this.turn.startedAt;
 			metrics.observe("mir_router_turn_ms", duration);
@@ -1416,17 +1313,8 @@ export class RouterLayer {
 			this.turnCount++;
 			this.lastTurnAt = Date.now();
 		} catch (err) {
-			// An abort this layer asked for is how a turn ends once it has answered:
-			// not a failure, and not a batch to retry.
-			if (this.endRequested) {
-				log.info("router turn ended after its reply", { thread: this.turn.originThreadId });
-				metrics.counter("mir_router_turns_ended_by_reply_total");
-			} else {
-				await this.handleTurnFailure(batch, err as Error);
-			}
+			await this.handleTurnFailure(batch, err as Error);
 		} finally {
-			this.sessionBusy.delete(sessionKey);
-			this.activeSessionKey = null;
 			this.turnInFlightSince = 0;
 			metrics.gauge("mir_router_turn_in_flight", 0);
 			// A stopped turn says nothing, and a name is not what the person stopped:
@@ -1477,27 +1365,6 @@ export class RouterLayer {
 		}
 	}
 
-	private async promptWithTimeout(session: AgentSessionLike, prompt: string): Promise<void> {
-		let timer: NodeJS.Timeout | undefined;
-		const timeout = new Promise<never>((_, reject) => {
-			timer = setTimeout(
-				() => reject(new Error(`router turn exceeded ${this.config.routerTurnTimeoutMs}ms`)),
-				this.config.routerTurnTimeoutMs,
-			);
-			timer.unref();
-		});
-		try {
-			await Promise.race([session.prompt(prompt), timeout]);
-		} catch (err) {
-			// A hung turn must not wedge the layer: abort it and let the retry path
-			// decide whether the batch is retried or failed.
-			await session.abort?.().catch(() => {});
-			throw err;
-		} finally {
-			if (timer) clearTimeout(timer);
-		}
-	}
-
 	private async handleTurnFailure(batch: InboxItem[], err: Error): Promise<void> {
 		metrics.counter("mir_router_turn_errors_total");
 		log.error("router turn failed", { error: err.message, items: batch.length });
@@ -1543,7 +1410,6 @@ export class RouterLayer {
 		// Tell the human when we give up, instead of silently swallowing the event.
 		const origin = this.originOf(exhausted);
 		if (origin) {
-			const channel = this.channelFor(origin.channelId);
 			const text = redactSecrets(
 				`I couldn't complete that request (${err.message}). The event is recorded; nothing was lost.`,
 			);
@@ -1588,7 +1454,7 @@ export class RouterLayer {
 	private async ensureReply(batch: InboxItem[]): Promise<void> {
 		if (this.turn.stoppedThreads.size > 0) return;
 		if (this.turn.replies.length > 0 || this.turn.dispatches.length > 0) return;
-		const text = this.turn.captured.trim();
+		const text = this.turn.answer.trim();
 		if (!text) return;
 		const origin = this.originOf(batch);
 		if (!origin) return;
@@ -1830,22 +1696,6 @@ export class RouterLayer {
 		].join("\n");
 	}
 
-	/** Only the same speaker counts: a person echoing the agent is not a repeat. */
-	private repeatsLast(threadLog: ThreadLog, threadId: string, entry: { role: string; text: string }): boolean {
-		try {
-			const all = threadLog.entries(threadId, 0);
-			for (let i = all.length - 1; i >= 0; i--) {
-				const seen = all[i];
-				// Only its own last words: a person echoing them is not a repeat.
-				if (seen === undefined || seen.kind !== "text" || seen.role !== entry.role) continue;
-				return seen.text === entry.text;
-			}
-			return false;
-		} catch {
-			return false;
-		}
-	}
-
 	private threadObjectId(threadId: string): string {
 		return `thread:${threadId}`;
 	}
@@ -1891,7 +1741,7 @@ export class RouterLayer {
 				this.dispatchQueue.push({ taskId: id, input });
 				return full;
 			}
-			await this.spawnWorker(full, input);
+			await this.spawnWorker(full);
 			return full;
 		}
 
@@ -1930,7 +1780,7 @@ export class RouterLayer {
 			return full;
 		}
 
-		await this.spawnWorker(full, input);
+		await this.spawnWorker(full);
 		return full;
 	}
 
@@ -2019,7 +1869,7 @@ export class RouterLayer {
 	}
 
 	/** Spawn a Worker process for an already-registered task. */
-	private async spawnWorker(task: Task, input: TaskInput): Promise<void> {
+	private async spawnWorker(task: Task): Promise<void> {
 		const now = Date.now();
 		const workerId = `worker-${crypto.randomUUID().slice(0, 12)}`;
 		task.workerId = workerId;
@@ -2111,7 +1961,7 @@ export class RouterLayer {
 			const task = this.tasks.get(next.taskId);
 			// The task may have been cancelled while it waited.
 			if (!task || task.status !== "queued") continue;
-			void this.spawnWorker(task, next.input).catch((err) => {
+			void this.spawnWorker(task).catch((err) => {
 				log.error("queued task spawn failed", { task: task.id, error: (err as Error).message });
 			});
 		}
@@ -2475,9 +2325,9 @@ export class RouterLayer {
 		const answeringThisThread = this.turnInFlightSince !== 0 && this.turn.originThreadId === threadId;
 		log.info("thread stopped", { thread: threadId, reason: why, tasks: stopped.length, turnAborted: answeringThisThread });
 		if (answeringThisThread) {
-			// Only that conversation's session: a stop in one chat is not a stop in
-			// every other chat the Router is holding.
-			await this.sessions.get(this.turn.originThreadId ?? SESSION_COLD)?.abort?.().catch(() => {});
+			// Only that conversation's run: a stop in one chat is not a stop in
+			// every other chat the Harness is holding.
+			await this.runs?.abort(threadId).catch(() => {});
 		}
 		// An entry of its own, which also moves the thread's state: a stop is not an
 		// absence of a reply.
@@ -2626,24 +2476,10 @@ export class RouterLayer {
 		return removed;
 	}
 
-	/** `abort` is the only lever pi gives for "stop the loop"; `runTurn` treats it as a clean end. */
-	private requestTurnEnd(): void {
-		if (this.endRequested) return;
-		this.endRequested = true;
-		const session = this.sessions.get(this.activeSessionKey ?? SESSION_COLD);
-		if (session === undefined) return;
-		// A tick later: the tool call that decided this is still unwinding, and aborting
-		// inside its own execution is a fight with the loop it is trying to stop.
-		const timer = setTimeout(() => {
-			void session.abort?.().catch(() => {});
-		}, 0);
-		timer.unref?.();
-	}
-
 	/** Watchdog hook: abort a hung turn. */
 	async abortTurn(reason: string): Promise<void> {
 		log.warn("aborting router turn", { reason });
-		await Promise.all(this.heldSessions().map((session) => session.abort?.().catch(() => {})));
+		if (this.turn.originThreadId !== undefined) await this.runs?.abort(this.turn.originThreadId).catch(() => {});
 	}
 
 	getTask(taskId: string): Task | undefined {
@@ -2671,21 +2507,12 @@ export class RouterLayer {
 		this.drainTimer = null;
 		for (const timer of this.helloTimers.values()) clearTimeout(timer);
 		this.helloTimers.clear();
-		// An in-flight turn may still touch the store; let it finish or abort it
-		// before the caller closes the database underneath it.
-		if (this.turnInFlightSince > 0) {
-			const busy = [...this.sessionBusy]
-				.map((key) => this.sessions.get(key))
-				.filter((held): held is AgentSessionLike => held !== undefined);
-			await Promise.all(busy.map((session) => session.abort?.().catch(() => {})));
-			await Promise.race([
-				Promise.all(busy.map((session) => settleSession(session).catch(() => {}))),
-				sleep(5000),
-			]);
+		// An in-flight turn may still touch the store; the Harness is what settles it,
+		// and closing it waits for the work it owns.
+		if (this.turnInFlightSince > 0 && this.turn.originThreadId !== undefined) {
+			await this.runs?.abort(this.turn.originThreadId).catch(() => {});
 		}
-		await Promise.all(this.heldSessions().map((session) => session.dispose().catch(() => {})));
-		this.sessions.clear();
-		this.sessionUsedAt.clear();
+		await this.runs?.dispose();
 	}
 }
 

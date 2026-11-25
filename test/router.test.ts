@@ -7,7 +7,7 @@ import { ContextManager } from "../src/context.ts";
 import { DEFAULT_CONFIG, type SuperAgentConfig } from "../src/types.ts";
 import { Journal } from "../src/journal.ts";
 import { RecordingChannel, FakeSpawner, makeTrigger, rmDir, tmpDir, waitFor, tick } from "./helpers/fakes.ts";
-import { scriptedFactory, type Script } from "./helpers/scripted-session.ts";
+import { scriptedRuns, type Script } from "./helpers/scripted-session.ts";
 import { ThreadLog } from "../src/threadlog.ts";
 import type { ThreadEntry } from "../src/threadlog.ts";
 import { createLogger } from "../src/telemetry.ts";
@@ -20,7 +20,9 @@ interface Harness {
 	channel: RecordingChannel;
 	spawner: FakeSpawner;
 	config: SuperAgentConfig;
-	sessions: ReturnType<typeof scriptedFactory>["sessions"];
+	sessions: ReturnType<typeof scriptedRuns>["sessions"];
+	/** The instructions the Router handed the run layer. */
+	instructions: string;
 	published: Array<{ threadId: string; entry: ThreadEntry }>;
 	threadLog: ThreadLog | undefined;
 	journal: Journal | undefined;
@@ -74,13 +76,15 @@ async function makeRouter(
 		objectRetention: 1000,
 	};
 	const journal = options.journal === true ? new Journal({ dir: `${dir}/journal`, log: createLogger({ level: "error", format: "json", write: () => {} }), git: false }) : undefined;
-	const { factory, sessions } = scriptedFactory({
+	const scripted = scriptedRuns({
 		script: options.script ?? (() => []),
 		detached: options.detached,
 	});
 	const router = await RouterLayer.create({
-		modelRuntime: {} as any,
-		model: {} as any,
+		runs: async (tools, instructions) => {
+			scripted.useTools(tools, instructions);
+			return scripted.runs;
+		},
 		config,
 		context,
 		threads,
@@ -88,7 +92,6 @@ async function makeRouter(
 		processManager: spawner,
 		store,
 		onTurnComplete: () => {},
-		sessionFactory: factory,
 		hands: options.hands,
 		threadLog,
 		journal,
@@ -102,7 +105,11 @@ async function makeRouter(
 		channel,
 		spawner,
 		config,
-		sessions,
+		sessions: scripted.sessions,
+		// A getter: the instructions are handed over when the first turn opens the run layer.
+		get instructions() {
+			return scripted.handed.instructions;
+		},
 		published,
 		threadLog,
 		journal,
@@ -799,28 +806,26 @@ test("the Router is offered use_skill, so the skills it is advertised can be rea
 	}
 });
 
-test("the invariants go to the system prompt, and the skills go with them", async () => {
-	// The system prompt is where a rule that must hold on every turn belongs. What
-	// this holds is the hand-over: the loader carries the invariants and the brain's
-	// six skills, and pi assembles both into the prompt the model is given.
+test("the invariants are the run's instructions, and the skills go with them", async () => {
+	// A rule that must hold on every turn belongs in the instructions, not in a skill. What
+	// this holds is the hand-over: the Router gives the run layer its invariants and its own
+	// skill catalogue, and nothing else's.
 	const h = await makeRouter({ script: () => [{ type: "tool", name: "respond_terminal", args: { text: "hi" } }] });
 	try {
 		h.router.submitTrigger(makeTrigger({ threadId: "the-chat", text: "hello" }));
 		await waitFor(() => (h.sessions[0]?.prompts.length ?? 0) > 0, 3000, "a turn");
-		const loader = h.sessions[0]!.resourceLoader as {
-			getAppendSystemPrompt(): string[];
-			getSkills(): { skills: Array<{ name: string }> };
-		};
 
-		const appended = loader.getAppendSystemPrompt().join("\n");
-		assert.match(appended, /Never mention the machinery/);
-		assert.match(appended, /Write like a person talking to a person/);
-		assert.match(appended, /Never promise to come back/);
+		assert.match(h.instructions, /Never mention the machinery/);
+		assert.match(h.instructions, /Write like a person talking to a person/);
+		assert.match(h.instructions, /Never promise to come back/);
 
 		// Default-no: the Router is advertised the procedures it has the tools to follow.
 		// `hands` and `subagents` describe a Worker's tools and are not among them.
-		const names = loader.getSkills().skills.map((skill) => skill.name).sort();
-		assert.deepEqual(names, ["chat-title", "conclusion", "dispatch"]);
+		assert.match(h.instructions, /chat-title/);
+		assert.match(h.instructions, /dispatch/);
+		// The catalogue lists a skill as `- `name`: description`; the Worker-only ones are absent.
+		assert.doesNotMatch(h.instructions, /`subagents`:/);
+		assert.doesNotMatch(h.instructions, /`hands`:/);
 	} finally {
 		await h.cleanup();
 	}
@@ -1291,22 +1296,6 @@ test("each chat has its own session, so nothing said in one reaches another", as
 		// the first chat's words are not in it.
 		assert.equal(h.sessions[1]!.prompts[0]!.includes("otter"), false);
 		assert.equal(h.sessions[0]!.prompts.length, 1, "and the first session was not reused");
-	} finally {
-		await h.cleanup();
-	}
-});
-
-test("a warm session set is capped, and a session mid-turn is never evicted", async () => {
-	const h = await makeRouter({ script: () => [{ type: "text", text: "ok" }] });
-	try {
-		for (let i = 0; i < 10; i++) {
-			h.router.submitTrigger({ ...makeTrigger({ text: `chat ${i}` }), threadId: `thread-${i}` });
-			await waitFor(() => h.channel.replies.length === i + 1, 2000, `reply ${i}`);
-		}
-		// Held, not ever-made: an evicted session is disposed, and the cap is on what
-		// the Router is still paying for.
-		const held = h.sessions.filter((session) => !session.disposed).length;
-		assert.ok(held <= 8, `held ${held} sessions`);
 	} finally {
 		await h.cleanup();
 	}

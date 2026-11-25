@@ -4,13 +4,13 @@ import { SuperAgent } from "../src/superagent.ts";
 import { MirStore } from "../src/store.ts";
 import { DEFAULT_CONFIG, type SuperAgentConfig } from "../src/types.ts";
 import { FakeSpawner, RecordingChannel, makeEvent, rmDir, tmpDir, waitFor, tick } from "./helpers/fakes.ts";
-import { scriptedFactory, type Script } from "./helpers/scripted-session.ts";
+import { scriptedRuns, type Script } from "./helpers/scripted-session.ts";
 
 async function makeAgent(options: { script?: Script; seed?: (store: MirStore) => void; config?: Partial<SuperAgentConfig> } = {}) {
 	const dir = tmpDir();
 	const channel = new RecordingChannel("http", "http");
 	const spawner = new FakeSpawner();
-	const { factory, sessions } = scriptedFactory({
+	const scripted = scriptedRuns({
 		script: options.script ?? (() => [{ type: "tool", name: "respond_http", args: { text: "ok" } }]),
 	});
 	const config: Partial<SuperAgentConfig> = {
@@ -43,7 +43,10 @@ async function makeAgent(options: { script?: Script; seed?: (store: MirStore) =>
 		processManager: spawner,
 		modelRuntime: { getModel: () => ({}) } as any,
 		model: {} as any,
-		sessionFactory: factory,
+		runs: async (tools, instructions) => {
+			scripted.useTools(tools, instructions);
+			return scripted.runs;
+		},
 	});
 	await agent.init();
 	await agent.start();
@@ -51,7 +54,7 @@ async function makeAgent(options: { script?: Script; seed?: (store: MirStore) =>
 		agent,
 		channel,
 		spawner,
-		sessions,
+		sessions: scripted.sessions,
 		dir,
 		cleanup: async () => {
 			await agent.stop();
@@ -66,9 +69,9 @@ test("dedupe: re-delivering the same event id processes it once", async () => {
 		const event = makeEvent({ id: "evt-1", text: "do the thing" });
 		await h.agent.submitEvent(event);
 		await h.agent.submitEvent(event);
-		await waitFor(() => h.sessions[0]!.prompts.length >= 1, 2000, "first turn");
+		await waitFor(() => (h.sessions[0]?.prompts.length ?? 0) >= 1, 2000, "first turn");
 		await tick(40);
-		assert.equal(h.sessions[0]!.prompts.length, 1, "the duplicate must not produce a second turn");
+		assert.equal(h.sessions[0]?.prompts.length ?? 0, 1, "the duplicate must not produce a second turn");
 		assert.equal(h.channel.replies.length, 1);
 	} finally {
 		await h.cleanup();
@@ -83,7 +86,7 @@ test("stale subscriptions: an unreachable worker falls back to the Router and is
 		await h.agent.submitEvent(makeEvent({ id: "evt-1", threadId: "thread-1", text: "follow-up" }));
 
 		await waitFor(() => h.channel.replies.length === 1, 2000, "router handled it");
-		assert.match(h.sessions[0]!.lastPrompt, /follow-up/);
+		assert.match(h.sessions[0]?.lastPrompt ?? "", /follow-up/);
 		assert.deepEqual(h.agent.getThreads().getSubscribers("thread-1"), []);
 	} finally {
 		await h.cleanup();
@@ -121,8 +124,8 @@ test("recovery: events left pending by a crash are replayed on boot", async () =
 		},
 	});
 	try {
-		await waitFor(() => h.sessions[0]!.prompts.length >= 1, 2000, "replayed turn");
-		assert.match(h.sessions[0]!.lastPrompt, /unfinished work from before the restart/);
+		await waitFor(() => (h.sessions[0]?.prompts.length ?? 0) >= 1, 2000, "replayed turn");
+		assert.match(h.sessions[0]?.lastPrompt ?? "", /unfinished work from before the restart/);
 		await waitFor(
 			() => h.agent.getStore().getEvent("evt-pending")?.status !== "pending",
 			2000,

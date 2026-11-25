@@ -22,6 +22,7 @@ import {
 	defineExtension,
 	type Conversation,
 	type ConversationId,
+	type HarnessOptions,
 	type LiveState,
 	type ModelRef,
 	type Storage,
@@ -47,6 +48,8 @@ export interface RunLayerOptions {
 	streamTimeoutMs?: number;
 	/** Where each Thread's conversation is remembered. Absent: in memory, for this process. */
 	links?: RunLinks;
+	/** The environment a conversation runs in: its hand, or nothing (ADR 0008). */
+	env?: HarnessOptions["env"];
 }
 
 /** Thread → conversation, so a run lands in the same transcript next time. */
@@ -109,6 +112,7 @@ export class RunLayer implements RunSeam {
 				...(options.streamTimeoutMs === undefined
 					? {}
 					: { settings: { stream: { timeoutMs: options.streamTimeoutMs } } }),
+				...(options.env === undefined ? {} : { env: options.env }),
 			},
 			BACKGROUND_CONTEXT,
 		);

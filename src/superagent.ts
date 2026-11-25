@@ -39,11 +39,14 @@ import { AppServer } from "./mcp-app/server.ts";
 import { instanceFile, removeInstance, writeInstance } from "./instance.ts";
 import { hashToken } from "./hands/protocol.ts";
 import { RunLayer } from "./run.ts";
+import { HandsClient } from "./hands/client.ts";
+import { handEnvFor } from "./hand-doc.ts";
 import { toRunTools } from "./run-tools.ts";
 import type { RunFactory } from "./router.ts";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { DashboardServer } from "./dashboard/server.ts";
 import type { HandStatus } from "./hands/protocol.ts";
+import type { HarnessOptions } from "@earendil-works/pi-durable";
 
 export interface SuperAgentDeps {
 	channels: Channel[];
@@ -76,6 +79,8 @@ export class SuperAgent {
 	private stopMcpServers: (() => void) | null = null;
 	private metricsServer: MetricsServerHandle | null = null;
 	private handsHub: HandsHub | null = null;
+	/** The daemon's own way in to the hub: a conversation's files are on a hand, so the Harness needs one. */
+	private handsClient: HandsClient | null = null;
 	private handsServer: HandsServer | null = null;
 	private apiServer: BrainServer | null = null;
 	/** Its `deliver` writes the answer into the chat's thread. */
@@ -421,6 +426,8 @@ export class SuperAgent {
 					tools: toRunTools(tools),
 					instructions,
 					...(this.config.routerTurnTimeoutMs > 0 ? { streamTimeoutMs: this.config.routerTurnTimeoutMs } : {}),
+					// A conversation runs where its `mir.hand` says; a conversation with none has no files.
+					...(this.config.hands.enabled ? { env: this.handEnv } : {}),
 				});
 				return runs;
 			},
@@ -836,6 +843,16 @@ export class SuperAgent {
 	/** Unix socket brains use to reach the hands hub. */
 	handsSocketPath(): string {
 		return this.config.hands.socketPath || join(this.config.stateDir, "hands.sock");
+	}
+
+	/** The Harness's env hook: one conversation's files, on the hand its `mir.hand` names. */
+	private readonly handEnv: NonNullable<HarnessOptions["env"]> = (target, context) =>
+		handEnvFor(target, this.handsClientForHub(), context);
+
+	/** The daemon's own client to the hub, made on first use and reused: a hand env per conversation. */
+	private handsClientForHub(): HandsClient {
+		this.handsClient ??= new HandsClient({ socketPath: this.handsSocketPath(), agent: "mir-daemon" });
+		return this.handsClient;
 	}
 
 	/** Live hands (execution environments), for `mir hands` and the Router. */

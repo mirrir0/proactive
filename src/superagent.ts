@@ -6,6 +6,7 @@
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { statSync } from "node:fs";
 import type { SuperAgentConfig, Trigger } from "./types.ts";
 import { DEFAULT_CONFIG } from "./types.ts";
 import type { Channel, ChannelEvent, ChannelKind } from "./channels/types.ts";
@@ -548,6 +549,9 @@ export class SuperAgent {
 			metrics.gauge("mir_router_queue_depth", status.queueDepth);
 			metrics.gauge("mir_tasks_dispatch_queue", status.dispatchQueue);
 		}
+		// The Harness's database is pruned by nothing, and the library has no delete path (ADR 0009).
+		// Observed hourly so growth is a number before it is a full disk.
+		metrics.gauge("mir_runs_db_bytes", sizeOf(join(this.config.stateDir, "runs.sqlite")));
 	}
 
 	private housekeeping(): void {
@@ -1017,4 +1021,13 @@ function eventFromStored(stored: StoredEvent): ChannelEvent {
 		replyTo: stored.replyTo,
 		receivedAt: stored.receivedAt,
 	};
+}
+
+/** A file's size, or 0 when it does not exist yet: a gauge that threw would hide every other one. */
+function sizeOf(path: string): number {
+	try {
+		return statSync(path).size;
+	} catch {
+		return 0;
+	}
 }

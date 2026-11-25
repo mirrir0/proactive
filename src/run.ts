@@ -1,0 +1,196 @@
+/**
+ * The durable run layer: one conversation per Thread, a submission per input, and an answer that
+ * is one entry rather than a concatenation of deltas.
+ *
+ * A **run** is the turns from an input to its final answer; a **turn** is one model response and
+ * its tool calls. The Harness owns both, so this module owns only what mir adds: which Thread is
+ * which conversation, what an input is for this system (a steer while a run works, a follow-up
+ * when it does not), and the one answer a caller reads back.
+ *
+ * It holds no session cache and no batching timer. Warmth is the Harness's (`contextRetentionMs`)
+ * and batching is a submission boundary, which is the difference between a queue of strings and
+ * a queue of things the library knows how to place.
+ */
+
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+	AssistantEntry,
+	Harness,
+	LiveDoc,
+	createRegistry,
+	defineExtension,
+	type Conversation,
+	type ConversationId,
+	type LiveState,
+	type ModelRef,
+	type Storage,
+	type ToolRegistration,
+} from "@earendil-works/pi-durable";
+import type { Models } from "@earendil-works/pi-ai";
+
+/** Chord's `Context`, taken from the Harness rather than imported: mir depends on pi-durable's surface. */
+type Context = Parameters<Harness["root"]>[0];
+
+export interface RunLayerOptions {
+	storage: Storage;
+	models: Models;
+	/** The model a conversation runs with. */
+	model: ModelRef;
+	/** Every tool a Router or a Worker may be offered; a conversation selects from it. */
+	tools?: readonly ToolRegistration[];
+	/** The system prompt's instructions section. */
+	instructions?: string;
+	/** Tool rounds one run may take. Unset: the library's default, which is no limit. */
+	maxTurns?: number;
+	/** A stream that stalls longer than this fails the request. */
+	streamTimeoutMs?: number;
+	/** Where each Thread's conversation is remembered. Absent: in memory, for this process. */
+	links?: RunLinks;
+}
+
+/** Thread → conversation, so a run lands in the same transcript next time. */
+export interface RunLinks {
+	get(threadId: string): ConversationId | undefined;
+	set(threadId: string, conversationId: ConversationId): void;
+}
+
+export interface RunResult {
+	/** The run's answer, or its last words when it ended without one. */
+	answer: string;
+	/** Why the run ended without an answer, when it did. */
+	failure?: string;
+	/** It steered a run already in flight rather than starting one. */
+	steered: boolean;
+}
+
+export class RunLayer {
+	private readonly options: RunLayerOptions;
+	private readonly harness: Harness;
+	private readonly conversations = new Map<string, ConversationId>();
+	private readonly links: RunLinks;
+	private readonly context: Context = BACKGROUND_CONTEXT;
+	private closed = false;
+
+	private constructor(options: RunLayerOptions, harness: Harness) {
+		this.options = options;
+		this.harness = harness;
+		this.links = options.links ?? this.conversations;
+	}
+
+	static async open(options: RunLayerOptions): Promise<RunLayer> {
+		const registry = createRegistry();
+		if (options.tools !== undefined && options.tools.length > 0) {
+			registry.install(defineExtension({ name: "mir", tools: [...options.tools] }));
+		}
+		const harness = await Harness.open(
+			options.storage,
+			{
+				models: options.models,
+				registry,
+				...(options.streamTimeoutMs === undefined
+					? {}
+					: { settings: { stream: { timeoutMs: options.streamTimeoutMs } } }),
+			},
+			BACKGROUND_CONTEXT,
+		);
+		const layer = new RunLayer(options, harness);
+		// A process that died mid-run left work; this is the whole point of the layer.
+		harness.resume();
+		return layer;
+	}
+
+	/** One input for one Thread. A run in flight is steered; an idle one starts. */
+	async run(threadId: string, input: string): Promise<RunResult> {
+		const conversation = await this.conversationFor(threadId);
+		const busy = await this.busy(conversation);
+		const submission = await conversation.submit(
+			{ type: "input", content: input, ...(busy ? { whenBusy: "steer" as const } : {}) },
+			this.context,
+		);
+		const settled = await submission.wait(this.context);
+		// `pi.live.run` is gone once a run ends, so turn counting is the library's while it lives
+		// (`live()`) and `runFailure` is the durable record of how it ended.
+		const live = await this.harness.snapshot(LiveDoc, conversation.id, this.context);
+		if (settled.status !== "done" || settled.answer === undefined) {
+			return {
+				answer: await this.lastWords(conversation),
+				...(live?.runFailure === undefined ? {} : { failure: live.runFailure.reason }),
+				steered: busy,
+			};
+		}
+		const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer!), this.context);
+		return { answer: textOf(entry), steered: busy };
+	}
+
+	/** Stop this Thread's run: queued inputs are withdrawn and its tasks aborted. */
+	async abort(threadId: string): Promise<void> {
+		const id = this.links.get(threadId);
+		if (id === undefined) return;
+		const conversation = await this.harness.conversation(id, this.context);
+		await conversation?.abort(this.context);
+	}
+
+	/** The live state a UI reads: the run, its turns, its tool calls, why it failed. */
+	async live(threadId: string): Promise<LiveState | undefined> {
+		const id = this.links.get(threadId);
+		if (id === undefined) return undefined;
+		return await this.harness.snapshot(LiveDoc, id, this.context);
+	}
+
+	async dispose(): Promise<void> {
+		if (this.closed) return;
+		this.closed = true;
+		await this.harness.close(this.context);
+	}
+
+	private async busy(conversation: Conversation): Promise<boolean> {
+		const live = await this.harness.snapshot(LiveDoc, conversation.id, this.context);
+		return live?.run !== undefined;
+	}
+
+	/** The Thread's conversation, created on first use with the agent this layer was opened with. */
+	private async conversationFor(threadId: string): Promise<Conversation> {
+		const known = this.links.get(threadId);
+		if (known !== undefined) {
+			const found = await this.harness.conversation(known, this.context);
+			if (found !== undefined) return found;
+		}
+		const created = await this.harness.createConversation(
+			{
+				ownership: { kind: "ownerless" },
+				agent: {
+					model: this.options.model,
+					...(this.options.maxTurns === undefined ? {} : { maxTurns: this.options.maxTurns }),
+					...(this.options.instructions === undefined ? {} : { instructions: this.options.instructions }),
+				},
+			},
+			this.context,
+		);
+		this.links.set(threadId, created.id);
+		return created;
+	}
+
+	/** The last assistant entry the transcript holds, for a run that ended without an answer. */
+	private async lastWords(conversation: Conversation): Promise<string> {
+		const page = await conversation.entries({ order: "descending" }, 20, undefined, this.context);
+		for (const entry of page.items) {
+			const text = textOf(entry);
+			if (text !== "") return text;
+		}
+		return "";
+	}
+}
+
+/** The text of a committed entry, whether it is a typed assistant entry or a record read back. */
+function textOf(entry: unknown): string {
+	const message = (entry as { model?: unknown[] } | null)?.model?.[0] as { content?: unknown } | undefined;
+	const content = message?.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((block) => {
+			const item = block as { type?: unknown; text?: unknown };
+			return item.type === "text" && typeof item.text === "string" ? item.text : "";
+		})
+		.join("");
+}

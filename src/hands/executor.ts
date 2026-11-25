@@ -7,7 +7,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { readFile, writeFile, readdir, stat, mkdir } from "node:fs/promises";
+import { readFile, writeFile, readdir, stat, lstat, mkdir, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import type {
 	EditInput,
@@ -18,7 +18,9 @@ import type {
 	HandPolicy,
 	HandResult,
 	ListDirInput,
+	ReadBinaryInput,
 	ReadFileInput,
+	RealPathInput,
 	ShellInput,
 	StatInput,
 	StreamName,
@@ -69,6 +71,13 @@ interface RunningJob {
 /** How much of a background job's output is kept for a later read. */
 const JOB_OUTPUT_CAP = 64 * 1024;
 
+/** The machine-readable half of a failure: a policy refusal keeps its own code, a filesystem error its errno. */
+function errorCode(err: unknown): string {
+	if (err instanceof HandPolicyError) return err.code;
+	const code = (err as { code?: unknown }).code;
+	return typeof code === "string" ? code : "unknown";
+}
+
 export class HandExecutor {
 	private running = 0;
 	/** They outlive the call and die with the hand, so a stopped brain leaves no server on a port. */
@@ -116,6 +125,10 @@ export class HandExecutor {
 					return this.killJob(input as { jobId?: string }, started);
 				case "readFile":
 					return await this.read(input as ReadFileInput, started);
+				case "readBinary":
+					return await this.readBinary(input as ReadBinaryInput, started);
+				case "realpath":
+					return await this.resolvePath(input as RealPathInput, started);
 				case "writeFile":
 					return await this.write(input as WriteFileInput, started);
 				case "editFile":
@@ -131,7 +144,7 @@ export class HandExecutor {
 			const message =
 				err instanceof HandPolicyError ? `${err.code}: ${err.message}` : (err as Error).message;
 			this.options.log.warn("hand op failed", { op, error: message });
-			return { ok: false, error: message, durationMs: Date.now() - started };
+			return { ok: false, error: message, code: errorCode(err), durationMs: Date.now() - started };
 		} finally {
 			this.running--;
 		}
@@ -604,15 +617,68 @@ export class HandExecutor {
 		if (isPathDenied(this.options.policy.denyReadPaths, target)) {
 			throw new HandPolicyError("path-denied", `this hand may not list ${input.path}`);
 		}
-		const entries = await readdir(target, { withFileTypes: true });
-		const data = entries
-			.map((entry) => ({
-				name: entry.name,
-				type: entry.isDirectory() ? "dir" : entry.isFile() ? "file" : "other",
-			}))
+		const dirents = (await readdir(target, { withFileTypes: true }))
 			.sort((a, b) => a.name.localeCompare(b.name))
 			.slice(0, 2000);
-		return { ok: true, data: { path: target, entries: data }, durationMs: Date.now() - started };
+		// One stat per entry, on this machine: a caller that needs sizes should not pay a round trip each.
+		const entries = await Promise.all(
+			dirents.map(async (entry) => {
+				const type = entry.isDirectory()
+					? "dir"
+					: entry.isFile()
+						? "file"
+						: entry.isSymbolicLink()
+							? "symlink"
+							: "other";
+				try {
+					const info = await lstat(path.join(target, entry.name));
+					return { name: entry.name, type, size: info.size, mtimeMs: info.mtimeMs };
+				} catch {
+					// Gone between the readdir and the stat: it is not an entry any more.
+					return { name: entry.name, type, size: 0, mtimeMs: 0 };
+				}
+			}),
+		);
+		return { ok: true, data: { path: target, entries }, durationMs: Date.now() - started };
+	}
+
+	/** Bytes, not text: decoding would corrupt an image, and redaction would corrupt it too. The roots are the boundary. */
+	private async readBinary(input: ReadBinaryInput, started: number): Promise<HandResult> {
+		const policy = this.options.policy;
+		const target = resolveInRoots(policy.roots, input.path, "path");
+		if (isPathDenied(policy.denyReadPaths, target)) {
+			throw new HandPolicyError("path-denied", `this hand may not read ${input.path}`);
+		}
+		const handle = await open(target, "r");
+		try {
+			const size = (await handle.stat()).size;
+			const offset = Math.max(0, Math.min(Math.floor(input.offset ?? 0), size));
+			const length = Math.min(Math.max(0, Math.floor(input.length ?? policy.maxFileBytes)), policy.maxFileBytes, size - offset);
+			const buffer = Buffer.alloc(length);
+			const { bytesRead } = await handle.read(buffer, 0, length, offset);
+			const window = buffer.subarray(0, bytesRead);
+			return {
+				ok: true,
+				// Base64 because a frame is JSON and bytes survive it only encoded.
+				data: { path: target, base64: window.toString("base64"), bytes: bytesRead, size, offset },
+				durationMs: Date.now() - started,
+			};
+		} finally {
+			await handle.close();
+		}
+	}
+
+	/** The canonical path, so two names for one file serialise as one file. */
+	private async resolvePath(input: RealPathInput, started: number): Promise<HandResult> {
+		const policy = this.options.policy;
+		const target = resolveInRoots(policy.roots, input.path, "path");
+		if (isPathDenied(policy.denyReadPaths, target)) {
+			throw new HandPolicyError("path-denied", `this hand may not resolve ${input.path}`);
+		}
+		const real = await realpath(target);
+		// Re-checked after resolution: a link may point somewhere the roots check never saw.
+		resolveInRoots(policy.roots, real, "realpath");
+		return { ok: true, data: { path: target, realPath: real }, durationMs: Date.now() - started };
 	}
 
 	private async statPath(input: StatInput, started: number): Promise<HandResult> {

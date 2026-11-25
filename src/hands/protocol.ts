@@ -102,10 +102,14 @@ export type HandOp =
 	| "exec"
 	| "shell"
 	| "readFile"
+/** Bytes, not text: an image or an archive is not a string and must not be decoded. */
+	| "readBinary"
 	| "writeFile"
 	| "editFile"
 	| "listDir"
 	| "stat"
+/** Where a path really is, after symlinks: two names for one file are one file to serialise. */
+	| "realpath"
 	| "git"
 /** Started by `exec { background: true }`. */
 	| "jobs"
@@ -171,6 +175,19 @@ export interface ListDirInput {
 	path: string;
 }
 
+/** A window of a file's bytes, base64 on the wire because a frame is JSON. */
+export interface ReadBinaryInput {
+	path: string;
+	/** Byte offset. Absent means the start of the file. */
+	offset?: number;
+	/** Bytes to return. Absent means the whole file, bounded by the policy cap. */
+	length?: number;
+}
+
+export interface RealPathInput {
+	path: string;
+}
+
 export interface StatInput {
 	path: string;
 }
@@ -186,10 +203,12 @@ export interface HandInputs {
 	exec: ExecInput;
 	shell: ShellInput;
 	readFile: ReadFileInput;
+	readBinary: ReadBinaryInput;
 	writeFile: WriteFileInput;
 	editFile: EditInput;
 	listDir: ListDirInput;
 	stat: StatInput;
+	realpath: RealPathInput;
 	git: GitInput;
 }
 
@@ -213,6 +232,8 @@ export interface HandResult {
 /** File contents, dir entries, … */
 	data?: unknown;
 	error?: string;
+/** The machine-readable half of `error`: a caller maps a code, never a sentence. */
+	code?: string;
 	durationMs: number;
 /** Output was cut. */
 	truncated?: boolean;
@@ -372,44 +393,39 @@ export function hashToken(token: string): string {
 	return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-/** Does this hand satisfy the capability a call needs? */
-export function capabilityFor(op: HandOp): { need: keyof HandCapabilities; value?: unknown } | null {
-	switch (op) {
-		case "exec":
-			return { need: "exec" };
-		case "git":
-			return { need: "git" };
-		case "readFile":
-		case "listDir":
-		case "stat":
-			return { need: "fs" };
-		case "writeFile":
-			return { need: "fs" };
-		default:
-			return null;
-	}
-}
-
+/**
+ * Does this hand satisfy the capability a call needs? The hub routes on this, so a missing
+ * case is a call sent to a hand that cannot serve it. The switch has no default: a new op
+ * is a compile error until it is classified, and an op this build does not know is refused.
+ */
 export function handSupports(
 	caps: HandCapabilities,
 	op: HandOp,
 ): { ok: boolean; reason?: string } {
-	if (op === "exec" && !caps.exec) return { ok: false, reason: "exec not granted" };
-	if (op === "git" && !caps.git) return { ok: false, reason: "git not granted" };
-	if (op === "writeFile" && caps.fs !== "rw") return { ok: false, reason: `filesystem is ${caps.fs}, not rw` };
-	if ((op === "readFile" || op === "listDir" || op === "stat") && caps.fs === "none") {
-		return { ok: false, reason: "filesystem not granted" };
+	switch (op) {
+		case "exec":
+			return caps.exec ? OK : { ok: false, reason: "exec not granted" };
+		case "shell":
+			return caps.shell ? OK : { ok: false, reason: "shell not granted" };
+		case "git":
+			return caps.git ? OK : { ok: false, reason: "git not granted" };
+		case "writeFile":
+		case "editFile":
+			return caps.fs === "rw" ? OK : { ok: false, reason: `filesystem is ${caps.fs}, not rw` };
+		case "readFile":
+		case "readBinary":
+		case "listDir":
+		case "stat":
+		case "realpath":
+			return caps.fs === "none" ? { ok: false, reason: "filesystem not granted" } : OK;
+		// A job is a process, and it is addressed to the hand that started it.
+		case "jobs":
+		case "jobOutput":
+		case "killJob":
+			return caps.exec ? OK : { ok: false, reason: "exec not granted" };
 	}
-	return { ok: true };
+	const unknown: never = op;
+	return { ok: false, reason: `unknown op: ${String(unknown)}` };
 }
 
-export function isHandOp(value: unknown): value is HandOp {
-	return (
-		value === "exec" ||
-		value === "readFile" ||
-		value === "writeFile" ||
-		value === "listDir" ||
-		value === "stat" ||
-		value === "git"
-	);
-}
+const OK: { ok: true } = { ok: true };

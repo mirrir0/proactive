@@ -11,7 +11,6 @@ import path from "node:path";
 import type {
 	ExecInput,
 	HandCapabilities,
-	HandOp,
 	HandPolicy,
 	HandPolicySummary,
 	ShellInput,
@@ -290,25 +289,4 @@ export function filteredEnv(
 		out[name] = value;
 	}
 	return out;
-}
-
-/** Human-readable policy summary for prompts and `mir hands list`. */
-export function describePolicy(policy: HandPolicy): string {
-	return [
-		`roots=${policy.roots.join(",") || "(none)"}`,
-		`exec=${policy.allow.join(",") || "(none)"}`,
-		`concurrency=${policy.maxConcurrent === undefined || policy.maxConcurrent <= 0 ? "unlimited" : String(policy.maxConcurrent)}`,
-		`timeout=${policy.defaultTimeoutMs}ms/${policy.maxTimeoutMs}ms`,
-		`output=${policy.maxOutputBytes}B`,
-	].join(" ");
-}
-
-/** Ops a hand can serve, given its capabilities (used by the hub's selector). */
-export function supportedOps(capabilities: HandCapabilities): HandOp[] {
-	const ops: HandOp[] = [];
-	if (capabilities.exec) ops.push("exec");
-	if (capabilities.git) ops.push("git");
-	if (capabilities.fs !== "none") ops.push("readFile", "listDir", "stat");
-	if (capabilities.fs === "rw") ops.push("writeFile");
-	return ops;
 }

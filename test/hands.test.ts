@@ -5,7 +5,6 @@ import fs from "node:fs";
 import os from "node:os";
 import { MirStore } from "../src/store.ts";
 import { buildConfig } from "../src/daemon.ts";
-import { mirPaths } from "../src/paths.ts";
 import { SecretRegistry } from "../src/security.ts";
 import { createLogger } from "../src/telemetry.ts";
 import { HandExecutor } from "../src/hands/executor.ts";
@@ -14,12 +13,13 @@ import { HandsServer } from "../src/hands/server.ts";
 import { HandsClient } from "../src/hands/client.ts";
 import { InProcessHand } from "./helpers/in-process-hand.ts";
 import { EndpointDaemon, parseEndpointArgs } from "../src/endpoint/main.ts";
-import { SuperAgent } from "../src/superagent.ts";
-import { createHandTools, formatHandResult } from "../src/hands/tools.ts";
+import { formatHandResult } from "../src/hands/tools.ts";
 import {
 	FrameDecoder,
 	HANDS_PROTOCOL_VERSION,
+	handSupports,
 	hashToken,
+	type HandOp,
 	type HandPolicy,
 } from "../src/hands/protocol.ts";
 import {
@@ -757,4 +757,128 @@ test("a hand with no cap runs as many calls as the machine can, and a cap still 
 	assert.equal(second.ok, false, "a cap that is set is still a cap");
 	assert.match(second.error ?? "", /at capacity/);
 	await rmDir(dir);
+});
+
+// ---------------------------------------------------------------------------
+// readBinary / realpath: the two ops an ExecutionEnv needs
+// ---------------------------------------------------------------------------
+
+test("executor: readBinary reads bytes, and a window is positional", async () => {
+	const dir = tmpDir();
+	try {
+		const executor = makeExecutor({ roots: [dir] });
+		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		fs.writeFileSync(path.join(dir, "pixel.png"), png);
+
+		const whole = await executor.run("readBinary", { path: "pixel.png" });
+		assert.equal(whole.ok, true);
+		const wholeData = whole.data as { base64: string; bytes: number; size: number; offset: number };
+		assert.deepEqual([...Buffer.from(wholeData.base64, "base64")], [...png]);
+		assert.equal(wholeData.bytes, png.byteLength);
+		assert.equal(wholeData.size, png.byteLength);
+
+		const window = await executor.run("readBinary", { path: "pixel.png", offset: 2, length: 3 });
+		const windowData = window.data as { base64: string; offset: number };
+		assert.deepEqual([...Buffer.from(windowData.base64, "base64")], [0x4e, 0x47, 0x0d]);
+		assert.equal(windowData.offset, 2);
+
+		// A missing file is a code a caller maps on, not a sentence it parses.
+		const missing = await executor.run("readBinary", { path: "nope.bin" });
+		assert.equal(missing.ok, false);
+		assert.equal(missing.code, "ENOENT");
+	} finally {
+		rmDir(dir);
+	}
+});
+
+test("executor: readBinary refuses a path outside the roots with a policy code", async () => {
+	const dir = tmpDir();
+	try {
+		const executor = makeExecutor({ roots: [dir] });
+		const escape = await executor.run("readBinary", { path: "../../etc/hosts" });
+		assert.equal(escape.ok, false);
+		assert.equal(escape.code, "path-outside-roots");
+	} finally {
+		rmDir(dir);
+	}
+});
+
+test("executor: realpath says where a link goes, and refuses one that leaves the roots", async () => {
+	const dir = tmpDir();
+	try {
+		const executor = makeExecutor({ roots: [dir] });
+		fs.writeFileSync(path.join(dir, "real.txt"), "x");
+		fs.symlinkSync("real.txt", path.join(dir, "link.txt"));
+
+		const inside = await executor.run("realpath", { path: "link.txt" });
+		assert.equal(inside.ok, true);
+		assert.equal((inside.data as { realPath: string }).realPath, fs.realpathSync(path.join(dir, "real.txt")));
+
+		// A link that points out of the roots is refused before it is resolved for the caller.
+		fs.symlinkSync("/etc/hosts", path.join(dir, "escape.txt"));
+		const escape = await executor.run("realpath", { path: "escape.txt" });
+		assert.equal(escape.ok, false);
+		assert.equal(escape.code, "path-outside-roots");
+	} finally {
+		rmDir(dir);
+	}
+});
+
+test("executor: a listing carries the size and time a caller branches on", async () => {
+	const dir = tmpDir();
+	try {
+		const executor = makeExecutor({ roots: [dir] });
+		fs.writeFileSync(path.join(dir, "a.txt"), "four");
+		fs.mkdirSync(path.join(dir, "sub"));
+		const listed = await executor.run("listDir", { path: "." });
+		assert.equal(listed.ok, true);
+		const entries = (listed.data as { entries: Array<{ name: string; type: string; size: number; mtimeMs: number }> }).entries;
+		const file = entries.find((entry) => entry.name === "a.txt");
+		assert.equal(file?.size, 4);
+		assert.ok((file?.mtimeMs ?? 0) > 0);
+		assert.equal(entries.find((entry) => entry.name === "sub")?.type, "dir");
+	} finally {
+		rmDir(dir);
+	}
+});
+
+test("handSupports: every op is classified, and a hand without a capability says which", () => {
+	const full = { exec: true, shell: true, fs: "rw" as const, git: true };
+	const bare = { exec: false, shell: false, fs: "none" as const, git: false };
+	const readOnly = { exec: true, shell: false, fs: "ro" as const, git: false };
+	const ops: HandOp[] = [
+		"exec",
+		"shell",
+		"readFile",
+		"readBinary",
+		"writeFile",
+		"editFile",
+		"listDir",
+		"stat",
+		"realpath",
+		"git",
+		"jobs",
+		"jobOutput",
+		"killJob",
+	];
+	for (const op of ops) {
+		assert.equal(handSupports(full, op).ok, true, `${op} should be allowed on a full hand`);
+	}
+	assert.equal(handSupports(bare, "exec").ok, false);
+	assert.equal(handSupports(bare, "shell").ok, false);
+	assert.equal(handSupports(bare, "git").ok, false);
+	assert.equal(handSupports(bare, "readFile").ok, false);
+	assert.equal(handSupports(bare, "readBinary").ok, false);
+	assert.equal(handSupports(bare, "realpath").ok, false);
+	assert.equal(handSupports(bare, "listDir").ok, false);
+	// A read-only hand reads but does not write, and it is not a shell.
+	assert.equal(handSupports(readOnly, "readBinary").ok, true);
+	assert.equal(handSupports(readOnly, "writeFile").ok, false);
+	assert.equal(handSupports(readOnly, "editFile").ok, false);
+	assert.equal(handSupports(readOnly, "shell").ok, false);
+	// A job is a process, so it follows exec.
+	assert.equal(handSupports(readOnly, "jobs").ok, true);
+	assert.equal(handSupports(bare, "jobs").ok, false);
+	// The wire can carry an op this build does not know: refused, not assumed.
+	assert.equal(handSupports(full, "teleport" as HandOp).ok, false);
 });

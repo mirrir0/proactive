@@ -11,7 +11,6 @@ import {
 	type ClientToHub,
 	type HandCall,
 	type HandCallResult,
-	type HandOp,
 	type HandStatus,
 	type HubToClient,
 	type StreamName,
@@ -319,19 +318,6 @@ export class HandsClient {
 			endpointId: options.endpointId,
 			timeoutMs: options.timeoutMs,
 		});
-	}
-
-	/** Convenience for a tool that only needs to know which ops are possible. */
-	supports(op: HandOp, endpointId?: string): boolean {
-		const hand = endpointId
-			? this.hands.find((h) => h.endpointId === endpointId)
-			: this.hands.find((h) => h.connected);
-		if (!hand) return false;
-		if (op === "exec") return hand.capabilities.exec;
-		if (op === "shell") return hand.capabilities.shell;
-		if (op === "git") return hand.capabilities.git;
-		if (op === "writeFile" || op === "editFile") return hand.capabilities.fs === "rw";
-		return hand.capabilities.fs !== "none";
 	}
 
 	close(): void {
